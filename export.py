@@ -23,7 +23,7 @@ FEX_SHA = "85da2e24694ccc987be5b6d72e7ce6b62da6a826dad4402b1852922f743f1a29"
 # Only these are copied. Saved logins, chat logs and screenshots stay where they are.
 GAME = ["PsoBB.exe", "ephinea.dll", "D3DCompiler_43.dll", "d3dx9_43.dll", "PSO.ini", "advanced_config.txt",
         "effectparams.txt", "reticle.txt", "data", "font", "dxdg"]
-SETTINGS = """title=Ephinea PSOBB
+SETTINGS = """title=Ephinea PSOBB (unofficial setup)
 dxvk-hud=fps
 FEX_SMCCHECKS=mtrack
 FEX_X87REDUCEDPRECISION=0

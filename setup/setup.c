@@ -55,6 +55,6 @@ void start(void)
         if (!failed) str("Version", "win7");
     }
     if (!quiet) MessageBoxA(0, failed ? "The settings could not be saved." : "Ready. Now start PsoBB.exe.",
-                            "Ephinea for Switch", failed ? MB_ICONERROR : MB_OK);
+                            "Unofficial Switch setup", failed ? MB_ICONERROR : MB_OK);
     ExitProcess(failed);
 }

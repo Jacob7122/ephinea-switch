@@ -1,4 +1,6 @@
-# Ephinea PSOBB on Nintendo Switch
+# Unofficial Switch setup for Ephinea PSOBB
+
+**Unofficial fan project. Not made, endorsed or supported by Ephinea or Sega. Phantasy Star Online is a trademark of Sega.**
 
 Builds a Switch package for **Phantasy Star Online Blue Burst (Ephinea)** from your own copy of the game. It is meant to run
 on the console itself, without Linux and without streaming, through [CorkDeck](https://github.com/plv890/CorkDeck) (Wine for Switch homebrew) and a
@@ -8,7 +10,7 @@ fixed version of its x86 translator, FEX.
 > Switch's type (Cortex-A57, Linux). The Switch build in `fex/` is made from the same patch, but **nobody has confirmed it on a real
 > console yet**. Speed, login and online play are untested.
 
-Not affiliated with Ephinea, Sega, Nintendo or CorkDeck. No game files are included, and none are changed. Please don't bother the
+Also not affiliated with Nintendo or CorkDeck. No game files are included, and none are changed. Please don't bother the
 Ephinea team with problems from this setup.
 
 ## You need
