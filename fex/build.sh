@@ -8,12 +8,12 @@ run=$(command -v podman || command -v docker)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq; apt-get install -y -qq git cmake ninja-build python3 curl xz-utils ca-certificates pkg-config >/dev/null
 V=llvm-mingw-20260505-ucrt-ubuntu-22.04-x86_64; FEX=395b132f346b1a45def246d10c52245edba1ef02
-AUTORUN=c8abf82d2c19665847f80166b0d3ed92bf618a14
 mkdir /w; cd /w
-curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20260505/$V.tar.xz | tar xJ
+curl -fsSL -O https://github.com/mstorsjo/llvm-mingw/releases/download/20260505/$V.tar.xz
+echo "986d7beef2f6d7e2f3939a1d04ac8746d614e7014557961e7e0d381d7bc5fdcd  $V.tar.xz" | sha256sum -c --quiet
+tar xJf $V.tar.xz
 export PATH=/w/$V/bin:$PATH
-mkdir abi; for f in cache_policy.h code_storage.h horizon.patch jit_registry.h unixlib.h; do
-    curl -fsSL -o abi/$f https://raw.githubusercontent.com/autorunhq/autorun/$AUTORUN/horizon-wine/fex/$f; done
+cp -r /in/autorun abi
 git init -q fex; cd fex; git fetch -q --depth=1 https://github.com/FEX-Emu/FEX.git $FEX; git checkout -q --detach FETCH_HEAD
 git apply /w/abi/horizon.patch; git apply /in/cpu-faults.patch
 git submodule update -q --init --depth=1 External/fmt External/xxhash External/range-v3 External/unordered_dense External/rpmalloc Source/Common/cpp-optparse

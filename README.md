@@ -1,7 +1,7 @@
 # Ephinea PSOBB on Nintendo Switch
 
-Builds a Switch package for **Phantasy Star Online Blue Burst (Ephinea)** from your own copy of the game. It runs on the
-console itself, without Linux and without streaming, through [CorkDeck](https://github.com/plv890/CorkDeck) (Wine for Switch homebrew) and a
+Builds a Switch package for **Phantasy Star Online Blue Burst (Ephinea)** from your own copy of the game. It is meant to run
+on the console itself, without Linux and without streaming, through [CorkDeck](https://github.com/plv890/CorkDeck) (Wine for Switch homebrew) and a
 fixed version of its x86 translator, FEX.
 
 > **Status: experimental.** The unmodified game reaches its title screen with these FEX fixes on an *emulated* ARM processor of the
@@ -13,7 +13,7 @@ Ephinea team with problems from this setup.
 
 ## You need
 
-- A Switch that already runs Atmosphère, with the versions [CorkDeck 0.6](https://github.com/plv890/CorkDeck/releases/tag/v0.6) asks for
+- A Switch that already runs Atmosphère from an emuMMC (CorkDeck requires one and warns of bans), with the versions [CorkDeck 0.6](https://github.com/plv890/CorkDeck/releases/tag/v0.6) asks for
   (32-bit games like this one need its boot patches, made for Atmosphère 1.12.3)
 - An installed, updated Ephinea client: the folder with `PsoBB.exe` and `ephinea.dll`
 - Python 3.8 or newer on Linux, Windows or macOS, and about 3 GB of free space on the PC and on the SD card
@@ -36,9 +36,13 @@ game, so don't share it.**
 
 ## Put it on the Switch
 
-1. Copy the `switch` folder from `switch-package` to the root of the SD card and merge it with the one there.
-2. Compare the card with the package: `python3 export.py --check switch-package /path/to/SD-card`
-3. Follow [STEPS.md](STEPS.md) on the console.
+1. **If the card already has a `switch/wine` folder** (CorkDeck or Autorun), rename that folder first. Copying over it would replace its
+   settings and mix versions.
+2. Copy the `switch` folder from `switch-package` to the root of the SD card and **merge** it with the one there. On a Mac, don't choose
+   "Replace" in Finder: it can delete the card's own `switch` folder.
+3. Compare the card with the package: `python3 export.py --check switch-package /path/to/SD-card`
+   (Windows: `py export.py --check switch-package E:\`). If a file differs, check again before copying it: card readers can misread.
+4. Follow [STEPS.md](STEPS.md) on the console.
 
 ## What was wrong
 
@@ -51,7 +55,8 @@ general corrections, found with our own small test programs and by reading FEX's
 - `int n` reports the right error, and the carry flag is right after a memory fault
 - full self-modifying code checks no longer hang on invalid instructions
 
-It has to run with `FEX_SMCCHECKS=mtrack`, which the exporter sets for this game. `fex/build.sh` rebuilds the DLL from source.
+It has to run with `FEX_SMCCHECKS=mtrack`: with CorkDeck's default, `none`, the game did not open in our test. The exporter sets it for this
+game, along with full x87 precision. `fex/build.sh` rebuilds the DLL from source.
 
 Known gaps: hardware breakpoints do not fire, `FXRSTOR` can misplace x87 registers, and x87 values can be lost when an error happens in
 the middle of a calculation.
@@ -66,8 +71,7 @@ the middle of a calculation.
 
 ## Licences and credits
 
-The scripts and `setup/` are MIT. `libwow64fex.dll` is [FEX](https://github.com/FEX-Emu/FEX) (MIT) with the Switch patches from
-[Autorun](https://github.com/autorunhq/autorun) (LGPL 2.1 or later); `fex/build.sh` names the exact sources, and the licence texts are in
-`fex/licenses/`. CorkDeck and the Windows
+The scripts and `setup/` are MIT. `libwow64fex.dll` is a modified [FEX](https://github.com/FEX-Emu/FEX) (MIT) with the Switch port's changes
+from [Autorun](https://github.com/autorunhq/autorun) (LGPL 2.1 or later): see [fex/NOTICE.md](fex/NOTICE.md). CorkDeck and the Windows
 components are downloaded from their own projects under their own licences. Thanks to the FEX, Wine, Autorun and CorkDeck authors, and
 to deltapath-eric for the [public report](https://github.com/ptitSeb/box64/issues/4304) that pointed the way.

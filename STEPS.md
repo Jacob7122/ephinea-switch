@@ -4,8 +4,9 @@
    patches. This game needs both. If your Atmosphère or Hekate files are customized, read what the boot step changes first: it
    replaces boot files.
 2. Start the console through CorkDeck's boot entry and open CorkDeck from its **HOME menu icon**.
-3. The Windows components are already on the card. **Say no to "Windows DLL updates" and to new CorkDeck versions.** An update puts back
-   the translator that cannot start this game. If it happened, copy `fex/libwow64fex.dll` to
+3. The Windows components are already on the card. Ignore "Windows DLL updates available": it shows because our translator differs from
+   the stock one. **Never choose Update or Verify files** in Maintenance > Windows components, and skip new CorkDeck versions for now.
+   Otherwise the stock translator can come back, and it cannot start this game. If that happened, copy `fex/libwow64fex.dll` to
    `switch/wine/drive_c/windows/system32/` again.
 4. Library > X > "Add a program from the card" > `drive_c/EphineaPSO/ephinea-setup.exe`. Play it once, and press OK at "Ready".
 5. Add `PsoBB.exe` from the same folder and play it. Leave the translator on FEX. The first start can take minutes.

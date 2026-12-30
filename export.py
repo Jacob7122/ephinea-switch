@@ -6,7 +6,7 @@
 
 Needs Python 3.8 or newer, nothing else. Contains no game files: they are copied from GAME_FOLDER.
 """
-import concurrent.futures as cf, hashlib, io, json, os, re, shutil, sys, time, urllib.request, zipfile, zlib
+import concurrent.futures as cf, hashlib, http.client, io, json, re, shutil, sys, time, urllib.request, zipfile, zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +26,7 @@ GAME = ["PsoBB.exe", "ephinea.dll", "D3DCompiler_43.dll", "d3dx9_43.dll", "PSO.i
 SETTINGS = """title=Ephinea PSOBB
 dxvk-hud=fps
 FEX_SMCCHECKS=mtrack
+FEX_X87REDUCEDPRECISION=0
 four-cores=1
 vsync=1
 dinput-gamepad=1
@@ -52,7 +53,7 @@ def fetch(url, digest):
             if hashlib.sha256(data).hexdigest() == digest.lower():
                 return data
             problem = "wrong checksum"
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:
             problem = e
         time.sleep(2 * attempt + 1)
     raise SystemExit(f"Download failed: {url}\n{problem}")
@@ -164,9 +165,15 @@ def build(game, out):
     for name in GAME:
         src = game / name
         if src.is_dir():
-            shutil.copytree(src, to / name)
+            shutil.copytree(src, to / name, copy_function=shutil.copyfile)
+            missing = not any((to / name).iterdir())
         elif src.is_file():
             shutil.copyfile(src, to / name)
+            missing = False
+        else:
+            missing = True
+        if missing:
+            print("    WARNING, missing or empty in the game folder:", name)
     shutil.copyfile(HERE / "setup/ephinea-setup.exe", to / "ephinea-setup.exe")
     (to / "PsoBB.wine-nx.txt").write_bytes(SETTINGS.encode())
     (to / "PsoBB.keys.txt").write_bytes(KEYS.encode())
@@ -198,8 +205,13 @@ def check(out, card):
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if len(a) == 3 and a[0] == "--check":
-        sys.exit(check(Path(a[1]), Path(a[2])))
-    if len(a) != 2 or a[0].startswith("-"):
-        sys.exit(__doc__)
-    build(Path(a[0]), Path(a[1]))
+    try:
+        if len(a) == 3 and a[0] == "--check":
+            sys.exit(check(Path(a[1]), Path(a[2])))
+        if len(a) != 2 or a[0].startswith("-"):
+            sys.exit(__doc__)
+        build(Path(a[0]), Path(a[1]))
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. Run the same command again to continue.")
+    except OSError as e:
+        sys.exit(f"\nCould not finish: {e}")
