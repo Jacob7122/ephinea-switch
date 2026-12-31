@@ -1,0 +1,263 @@
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index 60ae745..3e30e65 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -1768,6 +1768,20 @@ nvk_cmd_buffer_get_cbuf_addr(struct nvk_cmd_buffer *cmd,
+    }
+ 
+    case NVK_CBUF_TYPE_UBO_DESC: {
++#ifdef HAVE_SWITCH_PLATFORM
++      const struct nvk_descriptor_set *set = desc->sets[cbuf->desc_set].set;
++      if (desc->sets[cbuf->desc_set].type == NVK_DESCRIPTOR_SET_TYPE_SET &&
++          set != NULL && set->ubo_shadow != NULL &&
++          cbuf->desc_offset + sizeof(union nvk_buffer_descriptor) <=
++             set->layout->ubo_shadow_size_B) {
++         union nvk_buffer_descriptor ubo_desc;
++         memcpy(&ubo_desc, (const char *)set->ubo_shadow + cbuf->desc_offset,
++                sizeof(ubo_desc));
++         *addr_out = nvk_ubo_descriptor_addr(pdev, ubo_desc);
++         wine_nx_vk_ubo_binds[0]++;
++         return true;
++      }
++#endif
+       if (desc->sets[cbuf->desc_set].type != NVK_DESCRIPTOR_SET_TYPE_PUSH)
+          return false;
+ 
+diff --git a/src/nouveau/vulkan/nvk_cmd_draw.c b/src/nouveau/vulkan/nvk_cmd_draw.c
+index 0cbdd88..48015c8 100644
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -5,6 +5,7 @@
+ #include "nvk_buffer.h"
+ #include "nvk_entrypoints.h"
+ #include "nvk_cmd_buffer.h"
++#include "nvk_descriptor_set_layout.h"
+ #include "nvk_device.h"
+ #include "nvk_format.h"
+ #include "nvk_image.h"
+@@ -4451,6 +4452,7 @@ nvk_cmd_flush_gfx_cbufs(struct nvk_cmd_buffer *cmd)
+                P_INLINE_DATA(p, desc_addr);
+             } else {
+ #ifdef HAVE_SWITCH_PLATFORM
++               wine_nx_vk_ubo_binds[1]++;
+                nvk_cmd_buffer_switch_mme_consumer(cmd);
+ #endif
+                struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.c b/src/nouveau/vulkan/nvk_descriptor_set.c
+index 1b6798c..a6c94ab 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -132,6 +132,12 @@ write_desc(struct nvk_descriptor_writer *w, uint32_t binding, uint32_t elem,
+ {
+    void *dst = desc_ubo_data(w, binding, elem, desc_size);
+    memcpy(dst, desc_data, desc_size);
++
++   if (w->set != NULL && w->set->ubo_shadow != NULL) {
++      const size_t offset = (char *)dst - (char *)w->set_map;
++      if (offset + desc_size <= w->layout->ubo_shadow_size_B)
++         memcpy((char *)w->set->ubo_shadow + offset, desc_data, desc_size);
++   }
+ }
+ 
+ static void
+@@ -813,12 +819,14 @@ nvk_descriptor_set_create(struct nvk_device *dev,
+    uint32_t mem_size = sizeof(struct nvk_descriptor_set) +
+       layout->vk.dynamic_descriptor_count * sizeof(struct nvk_buffer_address);
+ 
+-   set = vk_object_zalloc(&dev->vk, NULL, mem_size,
++   set = vk_object_zalloc(&dev->vk, NULL, mem_size + layout->ubo_shadow_size_B,
+                           VK_OBJECT_TYPE_DESCRIPTOR_SET);
+    if (!set)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    set->pool = pool;
++   if (layout->ubo_shadow_size_B > 0)
++      set->ubo_shadow = (char *)set + mem_size;
+    set->size_B = layout->non_variable_descriptor_buffer_size;
+ 
+    if (layout->binding_count > 0 &&
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set.h b/src/nouveau/vulkan/nvk_descriptor_set.h
+index 4e20cdb..1dbac37 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set.h
++++ b/src/nouveau/vulkan/nvk_descriptor_set.h
+@@ -46,6 +46,9 @@ struct nvk_descriptor_set {
+    uint64_t mem_offset_B;
+    uint32_t size_B;
+ 
++   /* Cached copy of the first layout->ubo_shadow_size_B bytes, or NULL */
++   void *ubo_shadow;
++
+    union nvk_buffer_descriptor dynamic_buffers[];
+ };
+ 
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.c b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+index 55720aa..7c005f4 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -159,6 +159,58 @@ nvk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
+    vk_object_free(&dev->vk, NULL, layout);
+ }
+ 
++#ifdef HAVE_SWITCH_PLATFORM
++int wine_nx_vk_direct_ubo = 1;
++int wine_nx_vk_vertex_ubo = 1;
++unsigned int wine_nx_vk_ubo_binds[2];
++#endif
++
++/* A set may be read when a draw is recorded only if it can not change after it
++ * was bound, so one binding that allows this rules out the whole set.
++ */
++static uint32_t
++nvk_descriptor_set_layout_ubo_shadow_size(
++   const struct nvk_descriptor_set_layout *layout)
++{
++#ifdef HAVE_SWITCH_PLATFORM
++   const VkDescriptorBindingFlags late_flags =
++      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
++      VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
++      VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
++      VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
++   uint32_t size_B = 0;
++
++   if (!wine_nx_vk_direct_ubo ||
++       (layout->flags &
++        (VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT |
++         VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
++         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)))
++      return 0;
++
++   for (uint32_t b = 0; b < layout->binding_count; b++) {
++      const struct nvk_descriptor_set_binding_layout *binding =
++         &layout->binding[b];
++
++      if (binding->array_size == 0)
++         continue;
++      if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
++         return 0;
++      if (binding->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
++         continue;
++      if (binding->flags & late_flags)
++         return 0;
++
++      size_B = MAX2(size_B, binding->offset +
++                            binding->array_size * binding->stride);
++   }
++
++   /* The copy is part of every set. */
++   return size_B <= 1024 ? size_B : 0;
++#else
++   return 0;
++#endif
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ nvk_CreateDescriptorSetLayout(VkDevice device,
+                               const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+@@ -330,6 +382,7 @@ nvk_CreateDescriptorSetLayout(VkDevice device,
+    layout->non_variable_descriptor_buffer_size = buffer_size;
+    layout->max_buffer_size = buffer_size + max_variable_descriptor_size;
+    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
++   layout->ubo_shadow_size_B = nvk_descriptor_set_layout_ubo_shadow_size(layout);
+ 
+    struct mesa_blake3 blake3_ctx;
+    _mesa_blake3_init(&blake3_ctx);
+diff --git a/src/nouveau/vulkan/nvk_descriptor_set_layout.h b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+index 1948687..32f10af 100644
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.h
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.h
+@@ -60,6 +60,11 @@ struct nvk_descriptor_set_layout {
+    /* Number of bindings in this descriptor set */
+    uint32_t binding_count;
+ 
++   /* Bytes from the start of a set that cover every uniform buffer descriptor
++    * in it, if they can all be read while recording. Zero if they can not.
++    */
++   uint32_t ubo_shadow_size_B;
++
+    /* Address to the embedded sampler descriptor buffer.
+     *
+     * This is allocated from nvk_device::heap and has the size
+@@ -75,6 +80,16 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(nvk_descriptor_set_layout, vk.base,
+                                VkDescriptorSetLayout,
+                                VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
+ 
++#ifdef HAVE_SWITCH_PLATFORM
++/* Bind the uniform buffers of ordinary descriptor sets from the CPU's copy of
++ * the descriptor instead of having the GPU fetch it. */
++extern int wine_nx_vk_direct_ubo;
++/* Let vertex shaders read those uniform buffers as constant buffers. */
++extern int wine_nx_vk_vertex_ubo;
++/* Uniform buffer binds since the start: from the CPU's copy, fetched. */
++extern unsigned int wine_nx_vk_ubo_binds[2];
++#endif
++
+ void
+ nvk_descriptor_stride_align_for_type(const struct nvk_physical_device *pdev,
+                                      VkPipelineLayoutCreateFlags layout_flags,
+diff --git a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+index 9feed84..cfc15cd 100644
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -409,6 +409,16 @@ cbuf_set_is_push(const struct lower_descriptors_ctx *ctx, uint8_t desc_set)
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
+ }
+ 
++static bool
++cbuf_set_has_ubo_shadow(const struct lower_descriptors_ctx *ctx,
++                        uint8_t desc_set)
++{
++   const struct nvk_descriptor_set_layout *set_layout =
++      ctx->set_layouts[desc_set];
++
++   return set_layout != NULL && set_layout->ubo_shadow_size_B > 0;
++}
++
+ static void
+ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+ {
+@@ -464,8 +474,12 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+    /* Horizon skips the setup for fragment helper global loads. */
+    const bool fragment_cbufs = ctx->dev_info->sm == 53 &&
+                               nir->info.stage == MESA_SHADER_FRAGMENT;
++   const bool vertex_cbufs = ctx->dev_info->sm == 53 &&
++                             nir->info.stage == MESA_SHADER_VERTEX &&
++                             wine_nx_vk_vertex_ubo;
+ #else
+    const bool fragment_cbufs = false;
++   const bool vertex_cbufs = false;
+ #endif
+ 
+    for (uint32_t i = 0; i < num_cbufs; i++) {
+@@ -480,11 +494,13 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
+ 
+       /* Non-push descriptors need a non-prefetchable pushbuf fetch before
+        * Turing. Avoid it unless fragment helper lanes require cbuf loads.
++       * Vertex shaders use them if the CPU can bind them without that fetch.
+        */
+       if (ctx->dev_info->cls_eng3d < TURING_A &&
+           cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC &&
+           (debug_get_bool_option("NVK_SWITCH_NO_UBO_CBUF", false) ||
+-           (!fragment_cbufs && !cbuf_set_is_push(ctx, cbufs[i].key.desc_set))))
++           (!fragment_cbufs && !cbuf_set_is_push(ctx, cbufs[i].key.desc_set) &&
++            !(vertex_cbufs && cbuf_set_has_ubo_shadow(ctx, cbufs[i].key.desc_set)))))
+          continue;
+ 
+       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index e631049..afeb9ad 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -79,7 +79,13 @@ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+ 
+    assert(nak_flags <= UINT16_MAX);
+ 
++   bool vertex_ubo = false;
++#ifdef HAVE_SWITCH_PLATFORM
++   vertex_ubo = wine_nx_vk_direct_ubo && wine_nx_vk_vertex_ubo;
++#endif
++
+    return (no_cbufs ? 1 << 12 : 0)
++      | (vertex_ubo ? 1 << 15 : 0)
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
+       | (UINT64_C(10) << 16) /* Compiler ABI revision. */

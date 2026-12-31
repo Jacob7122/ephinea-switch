@@ -29,7 +29,7 @@ void start(void)
         {"CHARACTER_BANK", 1}, {"LARGE_BANK_WINDOW", 1}, {"QUICK_MENU_MATERIALS", 1},
         {"QUICK_MENU_UNTEKKED_WEAPONS", 1}, {"OPM_INVULNERABILITY", 1}, {"BLINKING_SDJZ", 1},
         {"MAG_ALERT_TIME", 30}, {"MENU_SCROLL_REPEAT_DELAY", 6}, {"MENU_SCROLL_REPEAT_INTERVAL", 5},
-        {"CAMERA_SENSITIVITY", 5}, {"CAMERA_DEADZONE", 10}, {"XINPUT_DEADZONE_RADIUS", 10},
+        {"CAMERA_SENSITIVITY", 5}, {"CAMERA_DEADZONE", 10}, {"USE_XINPUT", 0} /* needs Windows 8 */, {"XINPUT_DEADZONE_RADIUS", 10},
         {"XINPUT_AXIS_SNAPPING", 10}, {"XINPUT_TRIGGER_PRESS", 10}, {"INDTEX_SCALE_TELEPIPE", 100},
         {"INDTEX_SCALE_ENV", 100}, {"INDTEX_SCALE_PARTICLE", 100}};
     const char *c = GetCommandLineA();
@@ -42,7 +42,8 @@ void start(void)
         str("BILLING_SITE", SITE); str("OFFICIAL_SITE", SITE); num("CLIENT_CODE", 14);
         BIN("CTRLBUF", 2,0,0,0, 1,0,0,0, 0,0,0,0);
         num("EXT0", 2); num("FOCUS_SOUND", 1); str("FONT_JPN", "Tahoma");
-        BIN("GRAPHICCTRL", 0,0,0,0, 1,0,0,0, 2,0,0,0, 1,0,0,0, 2,0,0,0, 2,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0xff,0xff);
+        /* custom: everything low, view distance in the middle, automatic frame skip */
+        BIN("GRAPHICCTRL", 3,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0, 1,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0xff,0xff);
         num("INSTALL", 1); num("OldCheck", 1); num("WINDOW_MODE", 0); num("WORD_WRAP", 1);
         BIN("SOUNDCTRL", 1,0,0,0, 1,0,0,0, 1,0,0,0);
         RegCloseKey(key);

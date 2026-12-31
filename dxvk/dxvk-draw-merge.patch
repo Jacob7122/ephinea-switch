@@ -1,0 +1,2178 @@
+diff --git a/dxvk.conf b/dxvk.conf
+index 1c58703a..ac7f3249 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -1006,3 +1006,40 @@
+ # - Any positive value to limit the VRAM budget, in Megabytes
+ 
+ # dxvk.maxMemoryBudget = 0
++
++
++# Join small draws
++#
++# Joins consecutive triangle list, strip and fan draws that use the same state
++# into one indexed draw. The picture stays the same. For old games that make
++# thousands of draws of a few triangles each on slow hardware.
++#
++# Supported values:
++# - True/False
++
++# d3d9.mergeDraws = False
++
++
++# Largest indexed draw to join
++#
++# Number of indices, only used by d3d9.mergeDraws. 0 leaves indexed draws alone.
++
++# d3d9.mergeIndexLimit = 128
++
++
++# Skip redundant state
++#
++# Compares state with what was last sent before sending it again.
++#
++# Supported values:
++# - True/False
++
++# d3d9.skipRedundantState = False
++
++
++# Draw totals
++#
++# Writes totals of draws, joined draws and the reasons why draws could not be
++# joined to the log, once every given number of frames. 0 turns it off.
++
++# d3d9.drawStats = 0
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 9b72bb2e..f9b1038b 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -467,6 +467,13 @@ namespace dxvk {
+       m_implicitSwapchain->DestroyBackBuffers();
+       m_autoDepthStencil = nullptr;
+ 
++      m_merge.wantedVbs = { };
++      m_merge.wantedIb = DxvkBufferSlice();
++      m_merge.sentIb = D3D9DrawMerge::IndexBinding::Unknown;
++
++      for (uint32_t i = 0; i < caps::MaxStreams; i++)
++        InvalidateSentVertexBuffer(i);
++
+       // Unbind all buffers that were still bound to the backend to avoid leaks.
+       EmitCs([] (DxvkContext* ctx) {
+         ctx->bindIndexBuffer(DxvkBufferSlice(), VK_INDEX_TYPE_UINT32);
+@@ -1227,6 +1234,8 @@ namespace dxvk {
+     if (unlikely(src == dst))
+       return D3DERR_INVALIDCALL;
+ 
++    m_drawStats.copies++;
++
+     bool fastPath = true;
+ 
+     D3D9CommonTexture* dstTextureInfo = dst->GetCommonTexture();
+@@ -1875,6 +1884,9 @@ namespace dxvk {
+     // We have to ignore unbinding those buffers because of Operation Flashpoint Red River,
+     // so we should also clear the bindings here, to avoid leaks.
+     if (m_state.indices == nullptr) {
++      m_merge.wantedIb = DxvkBufferSlice();
++      m_merge.sentIb = D3D9DrawMerge::IndexBinding::Unknown;
++
+       EmitCs([](DxvkContext* ctx) {
+         ctx->bindIndexBuffer(DxvkBufferSlice(), VK_INDEX_TYPE_UINT32);
+       });
+@@ -1882,6 +1894,9 @@ namespace dxvk {
+ 
+     for (uint32_t i : bit::BitMask(~static_cast<uint32_t>(m_vbSlotTracking.bound) & ((1 << 16) - 1))) {
+       if (m_state.vertexBuffers[i].vertexBuffer == nullptr) {
++        m_merge.wantedVbs[i] = D3D9WantedVertexBuffer();
++        InvalidateSentVertexBuffer(i);
++
+         EmitCs([cIndex = i](DxvkContext* ctx) {
+           ctx->bindVertexBuffer(cIndex, DxvkBufferSlice(), 0);
+         });
+@@ -1904,6 +1919,7 @@ namespace dxvk {
+ 
+     D3D9DeviceLock lock = LockDevice();
+     BindFramebuffer();
++    m_drawStats.clears++;
+ 
+     // D3DCLEAR_ZBUFFER and D3DCLEAR_STENCIL are invalid flags
+     // if there is no currently bound DS (which can be the autoDS)
+@@ -2093,6 +2109,16 @@ namespace dxvk {
+   }
+ 
+ 
++  static D3D9FfvsPart GetTransformPart(uint32_t idx) {
++    if (idx == GetTransformIndex(D3DTS_VIEW))
++      return D3D9FfvsPart::View;
++    else if (idx == GetTransformIndex(D3DTS_PROJECTION))
++      return D3D9FfvsPart::Projection;
++    else
++      return idx >= GetTransformIndex(D3DTS_WORLD) ? D3D9FfvsPart::World : D3D9FfvsPart::TexMatrix;
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::MultiplyTransform(D3DTRANSFORMSTATETYPE TransformState, const D3DMATRIX* pMatrix) {
+     D3D9DeviceLock lock = LockDevice();
+ 
+@@ -2100,7 +2126,7 @@ namespace dxvk {
+ 
+     m_state.transforms[idx] = m_state.transforms[idx] * ConvertMatrix(pMatrix);
+ 
+-    m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++    MarkFixedFunctionVS(GetTransformPart(idx));
+ 
+     if (idx == GetTransformIndex(D3DTS_VIEW) || idx >= GetTransformIndex(D3DTS_WORLD))
+       m_dirty.set(D3D9DeviceDirtyFlag::FFVertexBlend);
+@@ -2158,8 +2184,11 @@ namespace dxvk {
+     if (unlikely(ShouldRecord()))
+       return m_recorder->SetMaterial(pMaterial);
+ 
++    if (m_d3d9Options.skipRedundantState && !std::memcmp(&m_state.material, pMaterial, sizeof(*pMaterial)))
++      return D3D_OK;
++
+     m_state.material = *pMaterial;
+-    m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++    MarkFixedFunctionVS(D3D9FfvsPart::Material);
+ 
+     return D3D_OK;
+   }
+@@ -2192,11 +2221,15 @@ namespace dxvk {
+       m_state.lights.resize(Index + 1);
+ 
+     auto& light = m_state.lights[Index];
++
++    if (m_d3d9Options.skipRedundantState && light.isValid && !std::memcmp(&light.light, pLight, sizeof(*pLight)))
++      return D3D_OK;
++
+     light.isValid = true;
+     light.light = *pLight;
+ 
+     if (light.isEnabled)
+-      m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++      MarkFixedFunctionVS(D3D9FfvsPart::Lights);
+ 
+     return D3D_OK;
+   }
+@@ -2240,7 +2273,7 @@ namespace dxvk {
+     light.isValid = true;
+     light.isEnabled = bool(Enable);
+ 
+-    m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++    MarkFixedFunctionVS(D3D9FfvsPart::Lights);
+     return D3D_OK;
+   }
+ 
+@@ -2452,7 +2485,7 @@ namespace dxvk {
+ 
+         case D3DRS_CLIPPLANEENABLE:
+           if (!Value != !oldValue)
+-            m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++            MarkFixedFunctionVS(D3D9FfvsPart::State);
+ 
+           m_dirty.set(D3D9DeviceDirtyFlag::ClipPlanes);
+           break;
+@@ -2475,11 +2508,11 @@ namespace dxvk {
+         case D3DRS_LIGHTING:
+         case D3DRS_NORMALIZENORMALS:
+         case D3DRS_LOCALVIEWER:
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case D3DRS_AMBIENT:
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case D3DRS_SPECULARENABLE:
+@@ -2498,7 +2531,7 @@ namespace dxvk {
+           break;
+ 
+         case D3DRS_RANGEFOGENABLE:
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case D3DRS_POINTSIZE: {
+@@ -2578,18 +2611,18 @@ namespace dxvk {
+           break;
+ 
+         case D3DRS_TWEENFACTOR:
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case D3DRS_VERTEXBLEND:
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case D3DRS_INDEXEDVERTEXBLENDENABLE:
+           if (CanSWVP() && Value)
+             m_dirty.set(D3D9DeviceDirtyFlag::FFVertexBlend);
+ 
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case D3DRS_ADAPTIVETESS_Y: {
+@@ -2991,6 +3024,10 @@ namespace dxvk {
+     if (!bSoftware && (m_behaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING))
+       return D3DERR_INVALIDCALL;
+ 
++    // The number of blend matrices uploaded depends on this
++    if (m_isSWVP != bool(bSoftware))
++      m_dirty.set(D3D9DeviceDirtyFlag::FFVertexBlend);
++
+     m_isSWVP = bSoftware;
+ 
+     return D3D_OK;
+@@ -3038,10 +3075,33 @@ namespace dxvk {
+     int32_t baseVertexIndex = 0;
+     uint32_t vertexCount    = GetVertexCount(PrimitiveType, PrimitiveCount);
+ 
+-    UploadPerDrawData(StartVertex, vertexCount, firstIndex, 0,
+-      baseVertexIndex, &dynamicSysmemVBOs, nullptr);
++    const bool merge = CanMergeDraw(PrimitiveType, PrimitiveCount)
++      && vertexCount <= 0xffffu && !UsesPerDrawVertexUpload();
+ 
+-    PrepareDraw(PrimitiveType, !dynamicSysmemVBOs, false);
++    if (merge) {
++      PrepareMergedDraw(true);
++    } else {
++      UploadPerDrawData(StartVertex, vertexCount, firstIndex, 0,
++        baseVertexIndex, &dynamicSysmemVBOs, nullptr);
++
++      PrepareDraw(PrimitiveType, !dynamicSysmemVBOs, false);
++    }
++
++    CountDraw(D3D9DrawCall::Dp, PrimitiveType, vertexCount);
++
++    if (!dynamicSysmemVBOs)
++      StartVertex += m_merge.vertexAdjust;
++
++    if (merge) {
++      const uint32_t vertexOffset = GetMergeVertexOffset(StartVertex, vertexCount);
++
++      uint32_t listIndex;
++      uint16_t* dst = AllocMergeIndices(3u * PrimitiveCount, listIndex);
++      WriteSequentialTriangles(m_triangleTable, dst, PrimitiveType, PrimitiveCount, StartVertex - vertexOffset);
++
++      EmitMergedDraw(listIndex, 3u * PrimitiveCount, vertexOffset);
++      return D3D_OK;
++    }
+ 
+     // Tests on Windows show that D3D9 does not do non-indexed instanced draws.
+     VkDrawIndirectCommand draw = {};
+@@ -3055,10 +3115,13 @@ namespace dxvk {
+ 
+       if (likely(drawArgs)) {
+         new (drawArgs) VkDrawIndirectCommand(draw);
++        m_drawStats.batched++;
+         return D3D_OK;
+       }
+     }
+ 
++    CountUnmergedDraw();
++
+     EmitCsCmd<VkDrawIndirectCommand>(D3D9CmdType::Draw, 1u,
+       [this] (DxvkContext* ctx, const VkDrawIndirectCommand* drawArgs, uint32_t drawCount) {
+         ctx->draw(drawCount, drawArgs);
+@@ -3088,6 +3151,10 @@ namespace dxvk {
+     bool dynamicSysmemIBO = false;
+ 
+     uint32_t indexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
++    CountDraw(D3D9DrawCall::Dip, PrimitiveType, indexCount);
++
++    if (m_d3d9Options.mergeDraws && MergeIndexedDraw(PrimitiveType, BaseVertexIndex, StartIndex, PrimitiveCount))
++      return D3D_OK;
+ 
+     UploadPerDrawData(MinVertexIndex, NumVertices, StartIndex, indexCount,
+       BaseVertexIndex, &dynamicSysmemVBOs, &dynamicSysmemIBO);
+@@ -3098,7 +3165,7 @@ namespace dxvk {
+     draw.indexCount = indexCount;
+     draw.instanceCount = GetInstanceCount();
+     draw.firstIndex = StartIndex;
+-    draw.vertexOffset = BaseVertexIndex;
++    draw.vertexOffset = BaseVertexIndex + (dynamicSysmemVBOs ? 0 : int32_t(m_merge.vertexAdjust));
+ 
+     // Batch draws without state changes if possible
+     if (m_csDataType == D3D9CmdType::DrawIndexed) {
+@@ -3106,10 +3173,13 @@ namespace dxvk {
+ 
+       if (likely(drawArgs)) {
+         new (drawArgs) VkDrawIndexedIndirectCommand(draw);
++        m_drawStats.batched++;
+         return D3D_OK;
+       }
+     }
+ 
++    CountUnmergedDraw();
++
+     EmitCsCmd<VkDrawIndexedIndirectCommand>(D3D9CmdType::DrawIndexed, 1u,
+       [this] (DxvkContext* ctx, VkDrawIndexedIndirectCommand* drawArgs, uint32_t drawCount) {
+       // If instancing is enabled for any vertex binding, but none of the instanced
+@@ -3132,6 +3202,26 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::ResetUpBindings(bool Indexed) {
++    m_state.vertexBuffers[0].vertexBuffer = nullptr;
++    m_state.vertexBuffers[0].offset       = 0;
++    m_state.vertexBuffers[0].length       = 0;
++    m_state.vertexBuffers[0].stride       = 0;
++
++    if (m_d3d9Options.mergeDraws)
++      WantVertexBuffer(0u, nullptr, 0u, 0u, 0u);
++
++    if (Indexed) {
++      m_state.indices = nullptr;
++
++      m_merge.wantedIb = DxvkBufferSlice();
++
++      if (m_merge.sentIb == D3D9DrawMerge::IndexBinding::Wanted)
++        m_merge.sentIb = D3D9DrawMerge::IndexBinding::Unknown;
++    }
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::DrawPrimitiveUP(
+           D3DPRIMITIVETYPE PrimitiveType,
+           UINT             PrimitiveCount,
+@@ -3148,10 +3238,33 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount))
+       return D3D_OK;
+ 
+-    PrepareDraw(PrimitiveType, false, false);
+-
+     uint32_t vertexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
+ 
++    const bool merge = CanMergeDraw(PrimitiveType, PrimitiveCount)
++      && CanMergeVertices(vertexCount, VertexStreamZeroStride);
++
++    if (merge)
++      PrepareMergedDraw(false);
++    else
++      PrepareDraw(PrimitiveType, false, false);
++
++    CountDraw(D3D9DrawCall::Up, PrimitiveType, vertexCount);
++
++    if (merge) {
++      const uint32_t firstVertex = UploadMergeVertices(pVertexStreamZeroData, vertexCount, VertexStreamZeroStride);
++      const uint32_t vertexOffset = GetMergeVertexOffset(firstVertex, vertexCount);
++
++      uint32_t firstIndex;
++      uint16_t* dst = AllocMergeIndices(3u * PrimitiveCount, firstIndex);
++      WriteSequentialTriangles(m_triangleTable, dst, PrimitiveType, PrimitiveCount, firstVertex - vertexOffset);
++
++      EmitMergedDraw(firstIndex, 3u * PrimitiveCount, vertexOffset);
++      ResetUpBindings(false);
++      return D3D_OK;
++    }
++
++    CountUnmergedDraw();
++
+     const uint32_t dataSize = GetUPDataSize(vertexCount, VertexStreamZeroStride);
+     const uint32_t bufferSize = GetUPBufferSize(vertexCount, VertexStreamZeroStride);
+ 
+@@ -3174,10 +3287,9 @@ namespace dxvk {
+       ctx->bindVertexBuffer(0, DxvkBufferSlice(), 0);
+     });
+ 
+-    m_state.vertexBuffers[0].vertexBuffer = nullptr;
+-    m_state.vertexBuffers[0].offset       = 0;
+-    m_state.vertexBuffers[0].length       = 0;
+-    m_state.vertexBuffers[0].stride       = 0;
++    InvalidateSentVertexBuffer(0);
++
++    ResetUpBindings(false);
+     return D3D_OK;
+   }
+ 
+@@ -3202,9 +3314,39 @@ namespace dxvk {
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
+ 
+-    PrepareDraw(PrimitiveType, false, false);
+-
+     uint32_t vertexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
++    CountDraw(D3D9DrawCall::Diup, PrimitiveType, vertexCount);
++
++    if (CanMergeDraw(PrimitiveType, PrimitiveCount) && vertexCount <= MaxMergeIndices) {
++      std::array<uint32_t, MaxMergeIndices> indices;
++      uint32_t min, max;
++
++      if (ReadIndices(pIndexData, IndexDataFormat != D3DFMT_INDEX16, vertexCount, indices.data(), min, max)
++       && uint64_t(max) < uint64_t(MinVertexIndex) + NumVertices
++       && CanMergeVertices(max - min + 1u, VertexStreamZeroStride)) {
++        PrepareMergedDraw(false);
++
++        const uint32_t firstVertex = UploadMergeVertices(
++          reinterpret_cast<const char*>(pVertexStreamZeroData) + size_t(min) * VertexStreamZeroStride,
++          max - min + 1u, VertexStreamZeroStride);
++        const uint32_t vertexOffset = GetMergeVertexOffset(firstVertex, max - min + 1u);
++        const uint32_t delta = firstVertex - vertexOffset - min;
++
++        uint32_t firstIndex;
++        uint16_t* dst = AllocMergeIndices(3u * PrimitiveCount, firstIndex);
++
++        WriteTriangleList(dst, PrimitiveType, PrimitiveCount, [&indices, delta] (uint32_t i) {
++          return uint16_t(indices[i] + delta);
++        });
++
++        EmitMergedDraw(firstIndex, 3u * PrimitiveCount, vertexOffset);
++        ResetUpBindings(true);
++        return D3D_OK;
++      }
++    }
++
++    PrepareDraw(PrimitiveType, false, false);
++    CountUnmergedDraw();
+ 
+     const uint32_t vertexDataSize = GetUPDataSize(MinVertexIndex + NumVertices, VertexStreamZeroStride);
+     const uint32_t vertexBufferSize = GetUPBufferSize(MinVertexIndex + NumVertices, VertexStreamZeroStride);
+@@ -3242,12 +3384,10 @@ namespace dxvk {
+       ctx->bindIndexBuffer(DxvkBufferSlice(), VK_INDEX_TYPE_UINT32);
+     });
+ 
+-    m_state.vertexBuffers[0].vertexBuffer = nullptr;
+-    m_state.vertexBuffers[0].offset       = 0;
+-    m_state.vertexBuffers[0].length       = 0;
+-    m_state.vertexBuffers[0].stride       = 0;
++    InvalidateSentVertexBuffer(0);
++    m_merge.sentIb = D3D9DrawMerge::IndexBinding::Unknown;
+ 
+-    m_state.indices = nullptr;
++    ResetUpBindings(true);
+     return D3D_OK;
+   }
+ 
+@@ -3446,7 +3586,7 @@ namespace dxvk {
+                     || decl->GetTexcoordMask() != m_state.vertexDecl->GetTexcoordMask();
+ 
+     if (dirtyFFShader)
+-      m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++      MarkFixedFunctionVS(D3D9FfvsPart::State);
+ 
+     const bool wasUsingProgrammableVS = UseProgrammableVS();
+ 
+@@ -3458,7 +3598,7 @@ namespace dxvk {
+       if (usesProgrammableVS) {
+         BindShader<D3D9ShaderType::VertexShader>(GetCommonShader(m_state.vertexShader));
+       } else {
+-        m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++        MarkFixedFunctionVS(D3D9FfvsPart::State);
+         BindFFUbershader<D3D9ShaderType::VertexShader>();
+       }
+     }
+@@ -3578,7 +3718,7 @@ namespace dxvk {
+     if (usesProgrammableVS) {
+       BindShader<D3D9ShaderType::VertexShader>(GetCommonShader(shader));
+     } else if (wasUsingProgrammableVS) {
+-      m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++      MarkFixedFunctionVS(D3D9FfvsPart::State);
+       BindFFUbershader<D3D9ShaderType::VertexShader>();
+     }
+ 
+@@ -4234,6 +4374,49 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::LogDrawStats() {
++    D3D9DeviceLock lock = LockDevice();
++
++    if (++m_drawStats.frames < m_d3d9Options.drawStats)
++      return;
++
++    const D3D9DrawStats stats = std::exchange(m_drawStats, D3D9DrawStats());
++
++    // One decimal is enough, and avoids printing long floats
++    auto perFrame = [&stats] (uint32_t value) {
++      uint32_t tenths = uint32_t((uint64_t(value) * 10u + stats.frames / 2u) / stats.frames);
++      return str::format(tenths / 10u, ".", tenths % 10u);
++    };
++
++    uint32_t draws = stats.calls[0] + stats.calls[1] + stats.calls[2] + stats.calls[3];
++
++    Logger::info(str::format("DrawStats: per frame over ", stats.frames, " frames:",
++      " draws=", perFrame(draws),
++      " (dp=", perFrame(stats.calls[0]), " dip=", perFrame(stats.calls[1]),
++      " up=", perFrame(stats.calls[2]), " diup=", perFrame(stats.calls[3]), ")",
++      " point=", perFrame(stats.types[1]), " line=", perFrame(stats.types[2] + stats.types[3]),
++      " list=", perFrame(stats.types[4]), " strip=", perFrame(stats.types[5]), " fan=", perFrame(stats.types[6]),
++      " verts=", perFrame(stats.vertices),
++      " | converted=", perFrame(stats.converted), " merged=", perFrame(stats.merged),
++      " batched=", perFrame(stats.batched), " vkdraws=", perFrame(draws - stats.merged)));
++
++    Logger::info(str::format("DrawStats: state skipped=", perFrame(stats.skipped),
++      " vsconst=", perFrame(stats.constUploads), " targets=", perFrame(stats.targets),
++      " clears=", perFrame(stats.clears), " copies=", perFrame(stats.copies),
++      " uploads=", perFrame(stats.uploads), " discards=", perFrame(stats.discards),
++      " submits=", perFrame(stats.submits)));
++
++    std::string reasons;
++
++    for (uint32_t i = 0u; i < stats.breaks.size(); i++) {
++      if (stats.breaks[i])
++        reasons += str::format(" ", D3D9DrawBreakNames[i], "=", perFrame(stats.breaks[i]), "/", perFrame(stats.breaksAlone[i]));
++    }
++
++    Logger::info(str::format("DrawStats: not joined because of (any/only):", reasons));
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::PresentEx(
+     const RECT* pSourceRect,
+     const RECT* pDestRect,
+@@ -4241,6 +4424,9 @@ namespace dxvk {
+     const RGNDATA* pDirtyRegion,
+           DWORD dwFlags) {
+ 
++    if (m_d3d9Options.drawStats)
++      LogDrawStats();
++
+     if (m_cursor.IsSoftwareCursor()) {
+       D3D9_SOFTWARE_CURSOR* pSoftwareCursor = m_cursor.GetSoftwareCursor();
+ 
+@@ -4655,9 +4841,14 @@ namespace dxvk {
+     if (unlikely(ShouldRecord()))
+       return m_recorder->SetStateTransform(idx, pMatrix);
+ 
+-    m_state.transforms[idx] = ConvertMatrix(pMatrix);
++    Matrix4 matrix = ConvertMatrix(pMatrix);
++
++    if (m_d3d9Options.skipRedundantState && !std::memcmp(&m_state.transforms[idx], &matrix, sizeof(matrix)))
++      return D3D_OK;
++
++    m_state.transforms[idx] = matrix;
+ 
+-    m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++    MarkFixedFunctionVS(GetTransformPart(idx));
+ 
+     if (idx == GetTransformIndex(D3DTS_VIEW)
+      || idx >= GetTransformIndex(D3DTS_WORLD))
+@@ -4702,7 +4893,7 @@ namespace dxvk {
+           break;
+ 
+         case DXVK_TSS_TEXCOORDINDEX:
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           break;
+ 
+         case DXVK_TSS_TEXTURETRANSFORMFLAGS:
+@@ -4710,7 +4901,7 @@ namespace dxvk {
+           if (Value & D3DTTFF_PROJECTED)
+             m_textureSlotTracking.projected |= 1 << Stage;
+ 
+-          m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++          MarkFixedFunctionVS(D3D9FfvsPart::State);
+           m_dirty.set(D3D9DeviceDirtyFlag::FFPixelShader);
+           break;
+ 
+@@ -4796,6 +4987,7 @@ namespace dxvk {
+     }
+ 
+     VkDeviceSize alignedSize = align(size, CACHE_LINE_SIZE);
++    m_upBufferOffset = align(m_upBufferOffset, CACHE_LINE_SIZE);
+ 
+     if (unlikely(m_upBufferOffset + alignedSize > UPBufferSize)) {
+       auto slice = m_upBuffer->allocateStorage();
+@@ -5531,6 +5723,9 @@ namespace dxvk {
+       m_discardMemoryCounter += desc.Size;
+       ThrottleAllocation();
+ 
++      NoteBreak(D3D9DrawBreak::Discard);
++      m_drawStats.discards++;
++
+       // Allocate a new backing slice for the buffer and set
+       // it as the 'new' mapped slice. This assumes that the
+       // only way to invalidate a buffer is by mapping it.
+@@ -5600,6 +5795,9 @@ namespace dxvk {
+     // too much memory and even more so to avoid using too much address space.
+     ThrottleAllocation();
+ 
++    NoteBreak(D3D9DrawBreak::Upload);
++    m_drawStats.uploads++;
++
+     auto dstBuffer = pResource->GetBufferSlice<D3D9_COMMON_BUFFER_TYPE_REAL>();
+     auto srcSlice = pResource->GetMappedSlice();
+ 
+@@ -5811,6 +6009,9 @@ namespace dxvk {
+         }
+ 
+         auto vboSlice = upSlice.slice.subSlice(copy.dstOffset, copy.copyBufferLength);
++        InvalidateSentVertexBuffer(i);
++        NoteBreak(D3D9DrawBreak::VertexBuffer);
++
+         EmitCs([
+           cStream      = i,
+           cBufferSlice = std::move(vboSlice),
+@@ -5830,6 +6031,9 @@ namespace dxvk {
+     }
+ 
+     if (dynamicSysmemIBO) {
++      m_merge.sentIb = D3D9DrawMerge::IndexBinding::Unknown;
++      NoteBreak(D3D9DrawBreak::IndexBuffer);
++
+       if (unlikely(iboUPBufferSize == 0)) {
+         EmitCs([](DxvkContext* ctx) {
+           ctx->bindIndexBuffer(DxvkBufferSlice(), VK_INDEX_TYPE_UINT32);
+@@ -6143,6 +6347,7 @@ namespace dxvk {
+     // Add commands to flush the threaded
+     // context, then flush the command list
+     uint64_t submissionId = ++m_submissionId;
++    m_drawStats.submits++;
+ 
+     EmitCs<false>([
+       cSubmissionFence  = m_submissionFence,
+@@ -6667,7 +6872,12 @@ namespace dxvk {
+ 
+ 
+   template<typename T>
+-  void D3D9DeviceEx::UpdatePushDataBlock(const T& Block) {
++  void D3D9DeviceEx::UpdatePushDataBlock(D3D9SentState<T>& Sent, const T& Block) {
++    if (!NeedsSend(Sent, Block))
++      return;
++
++    NoteBreak(D3D9DrawBreak::PushData);
++
+     EmitCs([cBlock = Block] (DxvkContext* ctx) {
+       ctx->pushData(T::Stages, T::Offset, sizeof(T), &cBlock);
+     });
+@@ -6676,13 +6886,13 @@ namespace dxvk {
+ 
+   void D3D9DeviceEx::UpdatePushData() {
+     if (m_dirty.test(D3D9DeviceDirtyFlag::PushDataShared))
+-      UpdatePushDataBlock(m_pushData.shared);
++      UpdatePushDataBlock(m_sent.pushShared, m_pushData.shared);
+     if (m_dirty.test(D3D9DeviceDirtyFlag::PushDataVs))
+-      UpdatePushDataBlock(m_pushData.vs);
++      UpdatePushDataBlock(m_sent.pushVs, m_pushData.vs);
+     if (m_dirty.test(D3D9DeviceDirtyFlag::PushDataFfvs))
+-      UpdatePushDataBlock(m_pushData.ffvs);
++      UpdatePushDataBlock(m_sent.pushFfvs, m_pushData.ffvs);
+     if (m_dirty.test(D3D9DeviceDirtyFlag::PushDataFfps))
+-      UpdatePushDataBlock(m_pushData.ffps);
++      UpdatePushDataBlock(m_sent.pushFfps, m_pushData.ffps);
+ 
+     m_dirty.clr(D3D9DeviceDirtyFlag::PushDataShared,
+                 D3D9DeviceDirtyFlag::PushDataVs,
+@@ -6822,6 +7032,9 @@ namespace dxvk {
+         feedbackLoopAspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+     }
+ 
++    NoteBreak(D3D9DrawBreak::Target);
++    m_drawStats.targets++;
++
+     // Create and bind the framebuffer object to the context
+     EmitCs([
+       cAttachments         = std::move(attachments),
+@@ -6893,6 +7106,11 @@ namespace dxvk {
+         VkExtent2D { vp.Width,      vp.Height     }};
+     }
+ 
++    if (!NeedsSend(m_sent.viewport, state))
++      return;
++
++    NoteBreak(D3D9DrawBreak::Viewport);
++
+     EmitCs([
+       cViewport = state
+     ] (DxvkContext* ctx) {
+@@ -6947,6 +7165,11 @@ namespace dxvk {
+       : uint16_t(0xffffu));
+     msState.setAlphaToCoverage(m_atocEnabled);
+ 
++    if (!NeedsSend(m_sent.multisample, msState))
++      return;
++
++    NoteBreak(D3D9DrawBreak::Other);
++
+     EmitCs([
+       cState = msState
+     ] (DxvkContext* ctx) {
+@@ -6992,6 +7215,13 @@ namespace dxvk {
+     for (uint32_t i = 0; i < 4; i++)
+       writeMasks |= (state[ColorWriteIndex(i)] & 0xfu) << (4u * i);
+ 
++    struct { DxvkBlendMode mode; uint16_t writeMasks; uint16_t alphaMasks; } blend = { mode, writeMasks, uint16_t(m_rtSlotTracking.hasAlphaSwizzle) };
++
++    if (!NeedsSend(m_sent.blend, bit::cast<decltype(m_sent.blend)::Type>(blend)))
++      return;
++
++    NoteBreak(D3D9DrawBreak::Blend);
++
+     EmitCs([
+       cMode       = mode,
+       cWriteMasks = writeMasks,
+@@ -7033,6 +7263,8 @@ namespace dxvk {
+       D3DCOLOR(m_state.renderStates[D3DRS_BLENDFACTOR]),
+       reinterpret_cast<float*>(&blendConstants));
+ 
++    NoteBreak(D3D9DrawBreak::Blend);
++
+     EmitCs([
+       cBlendConstants = blendConstants
+     ](DxvkContext* ctx) {
+@@ -7080,6 +7312,11 @@ namespace dxvk {
+     state.setStencilOpFront(frontOp);
+     state.setStencilOpBack(backOp);
+ 
++    if (!NeedsSend(m_sent.depthStencil, state))
++      return;
++
++    NoteBreak(D3D9DrawBreak::DepthStencil);
++
+     EmitCs([
+       cState = state
+     ] (DxvkContext* ctx) mutable {
+@@ -7105,6 +7342,11 @@ namespace dxvk {
+       ? VkSampleCountFlags(0u)
+       : VkSampleCountFlags(VK_SAMPLE_COUNT_1_BIT));
+ 
++    if (!NeedsSend(m_sent.rasterizer, state))
++      return;
++
++    NoteBreak(D3D9DrawBreak::Raster);
++
+     EmitCs([
+       cState  = state
+     ](DxvkContext* ctx) {
+@@ -7126,6 +7368,11 @@ namespace dxvk {
+     biases.depthBiasSlope    = slopeScaledDepthBias;
+     biases.depthBiasClamp    = 0.0f;
+ 
++    if (!NeedsSend(m_sent.depthBias, biases))
++      return;
++
++    NoteBreak(D3D9DrawBreak::Raster);
++
+     EmitCs([
+       cBiases = biases
+     ](DxvkContext* ctx) {
+@@ -7190,6 +7437,8 @@ namespace dxvk {
+ 
+     uint32_t ref = uint32_t(rs[D3DRS_STENCILREF]) & 0xff;
+ 
++    NoteBreak(D3D9DrawBreak::DepthStencil);
++
+     EmitCs([cRef = ref] (DxvkContext* ctx) {
+       ctx->setStencilReference(cRef);
+     });
+@@ -7197,9 +7446,28 @@ namespace dxvk {
+ 
+ 
+   void D3D9DeviceEx::BindSampler(DWORD Sampler) {
++    const D3D9CommonTexture* tex = GetCommonTexture(m_state.textures[Sampler]);
++
++    if (m_d3d9Options.skipRedundantState) {
++      // Everything the sampler is made of, except the view
++      // format which only matters with a border color.
++      std::array<DWORD, SamplerStateCount + 1u> key;
++      std::memcpy(key.data(), m_state.samplerStates[Sampler].data(), SamplerStateCount * sizeof(DWORD));
++
++      key[SamplerStateCount] = (tex && tex->IsCube() ? 1u : 0u)
++        | (tex && tex->Desc()->MipLevels > 1u ? 2u : 0u)
++        | (m_textureSlotTracking.depth & (1u << Sampler) ? 4u : 0u);
++
++      if (SamplerUsesBorderColor(Sampler))
++        m_sent.samplers[Sampler].valid = false;
++      else if (!NeedsSend(m_sent.samplers[Sampler], key))
++        return;
++    }
++
++    NoteBreak(D3D9DrawBreak::Sampler);
++
+     m_samplerBindCount++;
+ 
+-    const D3D9CommonTexture* tex = GetCommonTexture(m_state.textures[Sampler]);
+     const bool srgb = m_state.samplerStates[Sampler][D3DSAMP_SRGBTEXTURE] & 0x1;
+ 
+     Rc<DxvkImageView> imageView;
+@@ -7281,9 +7549,21 @@ namespace dxvk {
+     bool srgb = m_state.samplerStates[StateSampler][D3DSAMP_SRGBTEXTURE] & 0x1;
+     D3D9CommonTexture* commonTex = GetCommonTexture(m_state.textures[StateSampler]);
+ 
++    // The context keeps the view alive while it is bound,
++    // so comparing the address is enough.
++    const Rc<DxvkImageView>& imageView = commonTex->GetSampleView(srgb);
++
++    if (m_d3d9Options.skipRedundantState && imageView != nullptr && m_sent.textures[StateSampler] == imageView.ptr()) {
++      m_drawStats.skipped++;
++      return;
++    }
++
++    m_sent.textures[StateSampler] = imageView.ptr();
++    NoteBreak(D3D9DrawBreak::Texture);
++
+     EmitCs([
+       cSlot       = StateSampler,
+-      cImageView  = commonTex->GetSampleView(srgb)
++      cImageView  = imageView
+     ](DxvkContext* ctx) mutable {
+       auto [stage, slot] = D3D9ShaderResourceMapping::getTextureSlotInfo(cSlot);
+       ctx->bindResourceImageView(stage, slot, std::move(cImageView));
+@@ -7292,6 +7572,11 @@ namespace dxvk {
+ 
+ 
+   void D3D9DeviceEx::UnbindTextures(uint32_t mask) {
++    for (uint32_t i : bit::BitMask(mask))
++      m_sent.textures[i] = nullptr;
++
++    NoteBreak(D3D9DrawBreak::Texture);
++
+     EmitCs([cMask = mask] (DxvkContext* ctx) {
+       for (uint32_t i : bit::BitMask(cMask)) {
+         auto [stage, slot] = D3D9ShaderResourceMapping::getTextureSlotInfo(i);
+@@ -7539,6 +7824,35 @@ namespace dxvk {
+       m_dirty.clr(D3D9DeviceDirtyFlag::IndexBuffer);
+     }
+ 
++    if (m_d3d9Options.mergeDraws) {
++      // Offsets can only become part of the vertex index if
++      // no other stream uses that index as well.
++      const bool foldOffset = PrimitiveType != D3DPT_FORCE_DWORD
++        && !m_vbSlotTracking.instanced && m_state.vertexDecl != nullptr
++        && m_state.vertexDecl->GetStreamMask() == 1u;
++
++      if (unlikely(m_merge.foldOffset != foldOffset)) {
++        m_merge.foldOffset = foldOffset;
++        m_merge.dirtyVbs |= 1u;
++      }
++
++      if (unlikely(m_merge.dirtyVbs)) {
++        // Stream 0 is bound by the caller if nothing gets uploaded
++        if (UploadVBOs)
++          SyncVertexBuffers(~0u);
++        else
++          SyncVertexBuffers(~1u & ~m_vbSlotTracking.uploadPerDraw);
++      }
++
++      if (UploadIBO)
++        SyncIndexBuffer();
++
++      m_merge.samplerMask = usedSamplerMask;
++      m_merge.reusable = !UseProgrammableVS() && !UseProgrammablePS()
++        && !m_textureSlotTracking.unresolvableHazardRT
++        && !m_textureSlotTracking.unresolvableHazardDS;
++    }
++
+     if (m_dirty.any(D3D9DeviceDirtyFlag::PushDataShared,
+                     D3D9DeviceDirtyFlag::PushDataVs,
+                     D3D9DeviceDirtyFlag::PushDataFfvs,
+@@ -7620,6 +7934,8 @@ namespace dxvk {
+     if (unlikely(shader->needsCompile()))
+       m_dxvkDevice->requestCompileShader(shader);
+ 
++    NoteBreak(D3D9DrawBreak::Shader);
++
+     EmitCs([
+       cShader = std::move(shader)
+     ] (DxvkContext* ctx) mutable {
+@@ -7635,6 +7951,8 @@ namespace dxvk {
+       ? VK_SHADER_STAGE_VERTEX_BIT
+       : VK_SHADER_STAGE_FRAGMENT_BIT;
+ 
++    NoteBreak(D3D9DrawBreak::Shader);
++
+     EmitCs([
+       cShader = m_ffModules.GetShader<ShaderStage>()
+     ](DxvkContext* ctx) mutable {
+@@ -7646,6 +7964,8 @@ namespace dxvk {
+   void D3D9DeviceEx::BindInputLayout() {
+     m_dirty.clr(D3D9DeviceDirtyFlag::InputLayout);
+ 
++    NoteBreak(D3D9DrawBreak::Layout);
++
+     if (likely(m_state.vertexDecl)) {
+       std::array<uint32_t, caps::MaxStreams> streamFreq;
+ 
+@@ -7770,6 +8090,16 @@ namespace dxvk {
+         UINT                              Offset,
+         UINT                              Length,
+         UINT                              Stride) {
++    if (m_d3d9Options.mergeDraws) {
++      if (likely(pBuffer))
++        WantVertexBuffer(Slot, pBuffer->GetCommonBuffer()->GetBuffer<D3D9_COMMON_BUFFER_TYPE_REAL>(), Offset, Length, Stride);
++      else
++        WantVertexBuffer(Slot, nullptr, 0u, 0u, 0u);
++      return;
++    }
++
++    NoteBreak(D3D9DrawBreak::VertexBuffer);
++
+     if (likely(pBuffer)) {
+       Offset = std::min(Offset, Length);
+ 
+@@ -7796,6 +8126,18 @@ namespace dxvk {
+           UINT                              Offset,
+           UINT                              Length,
+           UINT                              Stride) {
++    if (m_d3d9Options.mergeDraws) {
++      auto& wanted = m_merge.wantedVbs[Slot];
++      wanted.offset = Offset;
++      wanted.length = Length;
++      wanted.stride = Stride;
++
++      m_merge.dirtyVbs |= 1u << Slot;
++      return;
++    }
++
++    NoteBreak(D3D9DrawBreak::VertexBuffer);
++
+     // Fast path for when only the offset of an already bound
+     // buffer changes to avoid ref-counting overhead.
+     Offset = std::min(Offset, Length);
+@@ -7812,6 +8154,23 @@ namespace dxvk {
+ 
+ 
+   void D3D9DeviceEx::BindIndices() {
++    if (m_d3d9Options.mergeDraws) {
++      m_merge.wantedIb = DxvkBufferSlice();
++      m_merge.wantedIbType = VK_INDEX_TYPE_UINT32;
++
++      if (likely(m_state.indices)) {
++        D3D9CommonBuffer* buffer = m_state.indices->GetCommonBuffer();
++        m_merge.wantedIb = buffer->GetBufferSlice<D3D9_COMMON_BUFFER_TYPE_REAL>();
++        m_merge.wantedIbType = DecodeIndexType(buffer->Desc()->Format);
++      }
++
++      if (m_merge.sentIb == D3D9DrawMerge::IndexBinding::Wanted)
++        m_merge.sentIb = D3D9DrawMerge::IndexBinding::Unknown;
++      return;
++    }
++
++    NoteBreak(D3D9DrawBreak::IndexBuffer);
++
+     if (likely(m_state.indices)) {
+       D3D9CommonBuffer* buffer = m_state.indices->GetCommonBuffer();
+       VkIndexType indexType = DecodeIndexType(buffer->Desc()->Format);
+@@ -7830,6 +8189,323 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::WantVertexBuffer(
++          uint32_t                Slot,
++    const Rc<DxvkBuffer>&         Buffer,
++          uint32_t                Offset,
++          uint32_t                Length,
++          uint32_t                Stride) {
++    auto& wanted = m_merge.wantedVbs[Slot];
++
++    if (wanted.buffer != Buffer)
++      wanted.buffer = Buffer;
++
++    wanted.offset = Offset;
++    wanted.length = Length;
++    wanted.stride = Stride;
++
++    m_merge.dirtyVbs |= 1u << Slot;
++  }
++
++
++  void D3D9DeviceEx::SyncVertexBuffers(uint32_t SlotMask) {
++    for (uint32_t i : bit::BitMask(m_merge.dirtyVbs & SlotMask)) {
++      const auto& wanted = m_merge.wantedVbs[i];
++
++      D3D9SentVertexBuffer binding;
++      binding.valid = true;
++
++      if (!i)
++        m_merge.vertexAdjust = 0u;
++
++      if (likely(wanted.buffer != nullptr)) {
++        binding.buffer = wanted.buffer.ptr();
++        binding.offset = std::min(wanted.offset, wanted.length);
++        binding.stride = wanted.stride;
++
++        // Turn whole vertices of the offset into a vertex index,
++        // so that draws from different offsets share one binding.
++        if (!i && m_merge.foldOffset && wanted.stride && !(wanted.stride & 3u) && wanted.offset < wanted.length) {
++          m_merge.vertexAdjust = wanted.offset / wanted.stride;
++          binding.offset = wanted.offset % wanted.stride;
++        }
++
++        binding.length = wanted.length - binding.offset;
++      }
++
++      auto& sent = m_merge.sentVbs[i];
++
++      if (sent.valid && sent.buffer == binding.buffer && sent.offset == binding.offset
++       && sent.length == binding.length && sent.stride == binding.stride)
++        continue;
++
++      NoteBreak(D3D9DrawBreak::VertexBuffer);
++
++      if (sent.valid && binding.buffer && sent.buffer == binding.buffer) {
++        EmitCs([
++          cSlotId       = i,
++          cOffset       = binding.offset,
++          cLength       = binding.length,
++          cStride       = binding.stride
++        ] (DxvkContext* ctx) {
++          ctx->bindVertexBufferRange(cSlotId, cOffset, cLength, cStride);
++        });
++      } else if (binding.buffer) {
++        EmitCs([
++          cSlotId       = i,
++          cBuffer       = wanted.buffer,
++          cOffset       = binding.offset,
++          cLength       = binding.length,
++          cStride       = binding.stride
++        ] (DxvkContext* ctx) mutable {
++          DxvkBufferSlice slice(std::move(cBuffer), cOffset, cLength);
++          ctx->bindVertexBuffer(cSlotId, std::move(slice), cStride);
++        });
++      } else {
++        EmitCs([cSlotId = i] (DxvkContext* ctx) {
++          ctx->bindVertexBuffer(cSlotId, DxvkBufferSlice(), 0);
++        });
++      }
++
++      sent = binding;
++    }
++
++    m_merge.dirtyVbs &= ~SlotMask;
++  }
++
++
++  void D3D9DeviceEx::SyncIndexBuffer() {
++    if (likely(m_merge.sentIb == D3D9DrawMerge::IndexBinding::Wanted))
++      return;
++
++    m_merge.sentIb = D3D9DrawMerge::IndexBinding::Wanted;
++    NoteBreak(D3D9DrawBreak::IndexBuffer);
++
++    EmitCs([
++      cBufferSlice = m_merge.wantedIb,
++      cIndexType   = m_merge.wantedIbType
++    ] (DxvkContext* ctx) mutable {
++      ctx->bindIndexBuffer(std::move(cBufferSlice), cIndexType);
++    });
++  }
++
++
++  uint16_t* D3D9DeviceEx::AllocMergeIndices(uint32_t IndexCount, uint32_t& FirstIndex) {
++    if (unlikely(m_merge.indexBuffer == nullptr)) {
++      DxvkBufferCreateInfo info;
++      info.size   = (D3D9DrawMerge::IndexCount + D3D9DrawMerge::IndexPadding) * sizeof(uint16_t);
++      info.usage  = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
++      info.access = VK_ACCESS_INDEX_READ_BIT;
++      info.stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++      info.debugName = "Merged draw indices";
++
++      m_merge.indexBuffer = m_dxvkDevice->createBuffer(info,
++        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      m_merge.indexPtr = reinterpret_cast<uint16_t*>(m_merge.indexBuffer->mapPtr(0));
++    }
++
++    if (unlikely(m_merge.indexOffset + IndexCount > D3D9DrawMerge::IndexCount)) {
++      auto slice = m_merge.indexBuffer->allocateStorage();
++
++      m_merge.indexOffset = 0u;
++      m_merge.indexPtr = reinterpret_cast<uint16_t*>(slice->mapPtr());
++
++      EmitCs([
++        cBuffer = m_merge.indexBuffer,
++        cSlice  = std::move(slice)
++      ] (DxvkContext* ctx) mutable {
++        ctx->invalidateBuffer(cBuffer, std::move(cSlice));
++      });
++    }
++
++    if (unlikely(m_merge.sentIb != D3D9DrawMerge::IndexBinding::Ring)) {
++      m_merge.sentIb = D3D9DrawMerge::IndexBinding::Ring;
++      NoteBreak(D3D9DrawBreak::IndexBuffer);
++
++      EmitCs([
++        cBufferSlice = DxvkBufferSlice(m_merge.indexBuffer)
++      ] (DxvkContext* ctx) mutable {
++        ctx->bindIndexBuffer(std::move(cBufferSlice), VK_INDEX_TYPE_UINT16);
++      });
++    }
++
++    FirstIndex = m_merge.indexOffset;
++    m_merge.indexOffset += IndexCount;
++    return m_merge.indexPtr + FirstIndex;
++  }
++
++
++  void D3D9DeviceEx::EmitMergedDraw(uint32_t FirstIndex, uint32_t IndexCount, uint32_t VertexOffset) {
++    m_drawStats.converted++;
++
++    if (likely(m_csDataType == D3D9CmdType::DrawMerged)) {
++      auto* last = reinterpret_cast<VkDrawIndexedIndirectCommand*>(m_csData->at(m_csData->count() - 1u));
++
++      if (likely(last->vertexOffset == int32_t(VertexOffset) && last->firstIndex + last->indexCount == FirstIndex)) {
++        last->indexCount += IndexCount;
++        m_drawStats.merged++;
++        return;
++      }
++    }
++
++    VkDrawIndexedIndirectCommand draw = { };
++    draw.indexCount = IndexCount;
++    draw.instanceCount = 1u;
++    draw.firstIndex = FirstIndex;
++    draw.vertexOffset = int32_t(VertexOffset);
++
++    if (m_csDataType == D3D9CmdType::DrawMerged) {
++      auto* drawArgs = m_csChunk->pushData(m_csData, 1u);
++
++      if (likely(drawArgs)) {
++        new (drawArgs) VkDrawIndexedIndirectCommand(draw);
++        m_drawStats.batched++;
++        return;
++      }
++    }
++
++    CountUnmergedDraw();
++
++    EmitCsCmd<VkDrawIndexedIndirectCommand>(D3D9CmdType::DrawMerged, 1u,
++      [] (DxvkContext* ctx, const VkDrawIndexedIndirectCommand* drawArgs, uint32_t drawCount) {
++        ctx->drawIndexed(drawCount, drawArgs);
++      });
++
++    new (m_csData->first()) VkDrawIndexedIndirectCommand(draw);
++  }
++
++
++  uint32_t D3D9DeviceEx::UploadMergeVertices(const void* pVertexData, uint32_t VertexCount, uint32_t Stride) {
++    const uint32_t dataSize = VertexCount * Stride;
++    auto& sent = m_merge.sentVbs[0];
++
++    // Place the data at a multiple of the stride inside the window
++    // that is already bound, so that no new binding is necessary.
++    bool inWindow = sent.valid && m_upBuffer != nullptr
++      && sent.buffer == m_upBuffer.ptr() && sent.stride == Stride
++      && sent.offset + sent.length == m_upBuffer->info().size
++      && sent.offset <= m_upBufferOffset;
++
++    if (inWindow) {
++      // The stride is not necessarily a power of two
++      VkDeviceSize offset = sent.offset + (uint32_t(m_upBufferOffset) - sent.offset + Stride - 1u) / Stride * Stride;
++
++      if (offset + dataSize <= m_upBuffer->info().size) {
++        std::memcpy(reinterpret_cast<char*>(m_upBufferMapPtr) + offset, pVertexData, dataSize);
++        m_upBufferOffset = offset + dataSize;
++        return uint32_t(offset - sent.offset) / Stride;
++      }
++    }
++
++    auto upSlice = AllocUPBuffer(dataSize);
++    std::memcpy(upSlice.mapPtr, pVertexData, dataSize);
++
++    sent.buffer = m_upBuffer.ptr();
++    sent.offset = uint32_t(upSlice.slice.offset());
++    sent.length = uint32_t(m_upBuffer->info().size - sent.offset);
++    sent.stride = Stride;
++    sent.valid  = true;
++
++    m_merge.dirtyVbs |= 1u;
++
++    NoteBreak(D3D9DrawBreak::VertexBuffer);
++
++    EmitCs([
++      cBufferSlice = DxvkBufferSlice(m_upBuffer, sent.offset, sent.length),
++      cStride      = Stride
++    ] (DxvkContext* ctx) mutable {
++      ctx->bindVertexBuffer(0, std::move(cBufferSlice), cStride);
++    });
++
++    return 0u;
++  }
++
++
++  bool D3D9DeviceEx::ReadIndices(
++    const void*                   pIndexData,
++          bool                    Is32Bit,
++          uint32_t                IndexCount,
++          uint32_t*               pIndices,
++          uint32_t&               Min,
++          uint32_t&               Max) const {
++    Min = ~0u;
++    Max = 0u;
++
++    // May be uncached memory, so read it once and in order
++    if (Is32Bit) {
++      std::memcpy(pIndices, pIndexData, IndexCount * sizeof(uint32_t));
++    } else {
++      std::array<uint16_t, 256> block;
++
++      for (uint32_t i = 0u; i < IndexCount; i += block.size()) {
++        uint32_t count = std::min<uint32_t>(IndexCount - i, block.size());
++        std::memcpy(block.data(), reinterpret_cast<const uint16_t*>(pIndexData) + i, count * sizeof(uint16_t));
++
++        for (uint32_t j = 0u; j < count; j++)
++          pIndices[i + j] = block[j];
++      }
++    }
++
++    for (uint32_t i = 0u; i < IndexCount; i++) {
++      Min = std::min(Min, pIndices[i]);
++      Max = std::max(Max, pIndices[i]);
++    }
++
++    return Max - Min < 0xffffu;
++  }
++
++
++  bool D3D9DeviceEx::MergeIndexedDraw(
++          D3DPRIMITIVETYPE        PrimitiveType,
++          INT                     BaseVertexIndex,
++          UINT                    StartIndex,
++          UINT                    PrimitiveCount) {
++    const uint32_t indexCount = GetVertexCount(PrimitiveType, PrimitiveCount);
++
++    D3D9CommonBuffer* ibo = GetCommonBuffer(m_state.indices);
++
++    if (indexCount > std::min(m_d3d9Options.mergeIndexLimit, MaxMergeIndices)
++     || !CanMergeDraw(PrimitiveType, PrimitiveCount) || UsesPerDrawVertexUpload()
++     || !ibo || ibo->DoPerDrawUpload() || ibo->NeedsReadback())
++      return false;
++
++    const bool is32Bit = ibo->Desc()->Format != D3D9Format::INDEX16;
++    const uint32_t indexSize = is32Bit ? 4u : 2u;
++
++    if ((uint64_t(StartIndex) + indexCount) * indexSize > ibo->Desc()->Size)
++      return false;
++
++    std::array<uint32_t, MaxMergeIndices> indices;
++    uint32_t min, max;
++
++    if (!ReadIndices(reinterpret_cast<const char*>(ibo->GetMappedSlice()->mapPtr()) + size_t(StartIndex) * indexSize,
++        is32Bit, indexCount, indices.data(), min, max))
++      return false;
++
++    if (int64_t(BaseVertexIndex) + min < 0 || int64_t(BaseVertexIndex) + max > 0x3fffffff)
++      return false;
++
++    PrepareMergedDraw(true);
++
++    const uint32_t firstVertex = uint32_t(BaseVertexIndex + int64_t(min)) + m_merge.vertexAdjust;
++    const uint32_t vertexOffset = GetMergeVertexOffset(firstVertex, max - min + 1u);
++    const uint32_t delta = firstVertex - vertexOffset - min;
++
++    uint32_t firstIndex;
++    uint32_t listCount = 3u * PrimitiveCount;
++    uint16_t* dst = AllocMergeIndices(listCount, firstIndex);
++
++    WriteTriangleList(dst, PrimitiveType, PrimitiveCount, [&indices, delta] (uint32_t i) {
++      return uint16_t(indices[i] + delta);
++    });
++
++    EmitMergedDraw(firstIndex, listCount, vertexOffset);
++    return true;
++  }
++
++
+   void D3D9DeviceEx::Begin(D3D9Query* pQuery) {
+     D3D9DeviceLock lock = LockDevice();
+ 
+@@ -8107,6 +8783,224 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::WriteFixedFunctionVSState(
++          D3D9FixedFunctionVS*    data,
++          uint32_t                LightCount,
++          D3D9FF_VertexBlendMode  BlendMode,
++          bool                    IndexedBlend) const {
++    data->GlobalAmbient = m_state.renderStates[D3DRS_AMBIENT];
++    data->TweenFactor = bit::cast<float>(m_state.renderStates[D3DRS_TWEENFACTOR]);
++
++    bool vertexHasPositionT = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT);
++    data->VertexHasPositionT = vertexHasPositionT;
++    data->VertexHasColor0    = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasColor0);
++    data->VertexHasColor1    = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasColor1);
++    data->VertexHasPointSize = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPointSize);
++    data->VertexHasFog       = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasFog);
++
++    bool lighting    = m_state.renderStates[D3DRS_LIGHTING] != 0 && !vertexHasPositionT;
++    bool colorVertex = m_state.renderStates[D3DRS_COLORVERTEX] != 0;
++    uint32_t mask    = (lighting && colorVertex)
++                     ? (data->VertexHasColor0 ? D3DMCS_COLOR1 : D3DMCS_MATERIAL)
++                     | (data->VertexHasColor1 ? D3DMCS_COLOR2 : D3DMCS_MATERIAL)
++                     : 0;
++
++    data->UseLighting      = lighting;
++    data->NormalizeNormals = m_state.renderStates[D3DRS_NORMALIZENORMALS];
++    data->LocalViewer      = m_state.renderStates[D3DRS_LOCALVIEWER] && lighting;
++
++    data->RangeFog         = m_state.renderStates[D3DRS_RANGEFOGENABLE];
++
++    data->DiffuseSource    = m_state.renderStates[D3DRS_DIFFUSEMATERIALSOURCE]  & mask;
++    data->AmbientSource    = m_state.renderStates[D3DRS_AMBIENTMATERIALSOURCE]  & mask;
++    data->SpecularSource   = m_state.renderStates[D3DRS_SPECULARMATERIALSOURCE] & mask;
++    data->EmissiveSource   = m_state.renderStates[D3DRS_EMISSIVEMATERIALSOURCE] & mask;
++
++    data->LightCount       = lighting ? LightCount : 0;
++
++    for (uint32_t i = 0; i < caps::MaxTextureBlendStages; i++) {
++      uint32_t transformFlags = m_state.textureStages[i][DXVK_TSS_TEXTURETRANSFORMFLAGS] & ~(D3DTTFF_PROJECTED);
++      uint32_t index          = m_state.textureStages[i][DXVK_TSS_TEXCOORDINDEX];
++      uint32_t indexFlags     = (index & TCIMask) >> TCIOffset;
++
++      transformFlags &= 0b111;
++      index          &= 0b111;
++
++      data->TexcoordTransformFlags[i]  = transformFlags;
++      data->TexcoordFlags[i]   = indexFlags;
++      data->TexcoordIndices[i] = index;
++    }
++
++    data->VertexTexcoordDeclMask = m_state.vertexDecl != nullptr ? m_state.vertexDecl->GetTexcoordMask() : 0;
++
++    data->VertexBlendMode = uint8_t(BlendMode);
++
++    if (BlendMode == D3D9FF_VertexBlendMode_Normal) {
++      data->VertexBlendIndexed = IndexedBlend;
++      data->VertexBlendCount   = m_state.renderStates[D3DRS_VERTEXBLEND] & 0xff;
++    }
++
++    data->VertexClipping = m_state.renderStates[D3DRS_CLIPPLANEENABLE] != 0;
++  }
++
++
++  void D3D9DeviceEx::UpdateFixedFunctionVSData(
++          bool                    HasPositionT,
++          D3D9FF_VertexBlendMode  BlendMode,
++          bool                    IndexedBlend) {
++    auto& data = *reinterpret_cast<D3D9FixedFunctionVS*>(m_ffvsData);
++
++    if (unlikely(!m_ffvsValid)) {
++      m_ffvsParts.set(D3D9FfvsPart::World, D3D9FfvsPart::View, D3D9FfvsPart::Projection,
++        D3D9FfvsPart::TexMatrix, D3D9FfvsPart::Lights, D3D9FfvsPart::Material, D3D9FfvsPart::State);
++      m_ffvsNormalStale = true;
++    }
++
++    // Parts that the shader does not read with the current state
++    // stay pending until a draw needs them, so that changing them
++    // neither costs an upload nor separates draws.
++    D3D9FfvsParts parts = m_ffvsParts;
++    D3D9FfvsParts pending;
++    D3D9FfvsParts changed;
++
++    const bool lit = m_state.renderStates[D3DRS_LIGHTING] != 0 && !HasPositionT;
++
++    auto update = [&changed] (auto& dst, const auto& src, D3D9FfvsPart part) {
++      static_assert(sizeof(dst) == sizeof(src));
++
++      if (!std::memcmp(&dst, &src, sizeof(dst)))
++        return false;
++
++      std::memcpy(&dst, &src, sizeof(dst));
++      changed.set(part);
++      return true;
++    };
++
++    const auto& view = m_state.transforms[GetTransformIndex(D3DTS_VIEW)];
++
++    if (parts.any(D3D9FfvsPart::World, D3D9FfvsPart::View, D3D9FfvsPart::Projection)) {
++      if (HasPositionT) {
++        pending.set(parts & D3D9FfvsParts(D3D9FfvsPart::World, D3D9FfvsPart::View, D3D9FfvsPart::Projection));
++      } else {
++        bool dirty = false;
++
++        if (parts.any(D3D9FfvsPart::World, D3D9FfvsPart::View)) {
++          auto worldView = view * m_state.transforms[GetTransformIndex(D3DTS_WORLD)];
++
++          if (update(data.WorldView, worldView, parts.test(D3D9FfvsPart::View) ? D3D9FfvsPart::View : D3D9FfvsPart::World)) {
++            m_ffvsNormalStale = true;
++            dirty = true;
++          }
++        }
++
++        if (parts.test(D3D9FfvsPart::View))
++          update(data.InverseView, transpose(inverse(view)), D3D9FfvsPart::View);
++
++        if (parts.test(D3D9FfvsPart::Projection))
++          dirty |= update(data.Projection, m_state.transforms[GetTransformIndex(D3DTS_PROJECTION)], D3D9FfvsPart::Projection);
++
++        if (dirty)
++          data.WorldViewProj = data.Projection * data.WorldView;
++      }
++    }
++
++    if (parts.any(D3D9FfvsPart::Lights, D3D9FfvsPart::View)) {
++      if (lit) {
++        uint32_t lightCount = 0u;
++
++        for (const auto& light : m_state.lights) {
++          if (!light.isEnabled)
++            continue;
++
++          if (unlikely(!light.light.Type || light.light.Type > D3DLIGHT_DIRECTIONAL))
++            continue;
++
++          update(data.Lights[lightCount++], D3D9Light(light.light, view), D3D9FfvsPart::Lights);
++
++          if (lightCount == caps::MaxEnabledLights)
++            break;
++        }
++
++        m_ffvsLightCount = lightCount;
++      } else {
++        pending.set(D3D9FfvsPart::Lights);
++      }
++    }
++
++    if (parts.test(D3D9FfvsPart::Material)) {
++      if (lit)
++        update(data.Material, m_state.material.get(), D3D9FfvsPart::Material);
++      else
++        pending.set(D3D9FfvsPart::Material);
++    }
++
++    if (parts.any(D3D9FfvsPart::State, D3D9FfvsPart::Lights, D3D9FfvsPart::View)) {
++      constexpr size_t offset = offsetof(D3D9FixedFunctionVS, GlobalAmbient);
++      constexpr size_t size = sizeof(D3D9FixedFunctionVS) - offset;
++
++      std::array<char, size> old;
++      std::memcpy(old.data(), &m_ffvsData[offset], size);
++
++      WriteFixedFunctionVSState(&data, lit ? m_ffvsLightCount : 0u, BlendMode, IndexedBlend);
++
++      if (std::memcmp(old.data(), &m_ffvsData[offset], size))
++        changed.set(D3D9FfvsPart::State);
++
++      if (HasPositionT)
++        update(data.ViewportInfo, m_viewportInfo, D3D9FfvsPart::State);
++    }
++
++    bool hasTexgen = false;
++    bool hasTexTransform = false;
++
++    for (uint32_t i = 0u; i < caps::MaxTextureBlendStages; i++) {
++      hasTexgen |= data.TexcoordFlags[i] != 0u;
++      hasTexTransform |= data.TexcoordTransformFlags[i] != 0u;
++    }
++
++    if (parts.test(D3D9FfvsPart::TexMatrix)) {
++      if (hasTexTransform) {
++        for (uint32_t i = 0u; i < data.TexcoordMatrices.size(); i++)
++          update(data.TexcoordMatrices[i], m_state.transforms[GetTransformIndex(D3DTS_TEXTURE0) + i], D3D9FfvsPart::TexMatrix);
++      } else {
++        pending.set(D3D9FfvsPart::TexMatrix);
++      }
++    }
++
++    // Not only for lighting and texgen: a ps_3_0 shader may read the normal.
++    if (m_ffvsNormalStale && !HasPositionT) {
++      update(data.NormalMatrix, tryInverse(data.WorldView).value_or(Matrix4(1.0f)), D3D9FfvsPart::World);
++      m_ffvsNormalStale = false;
++    }
++
++    m_ffvsParts = pending;
++
++    if (m_ffvsValid && changed.isClear()) {
++      m_drawStats.skipped++;
++      return;
++    }
++
++    std::memcpy(GetConstantBuffer(CbvIndex::VSFixedFunction).AllocTyped<D3D9FixedFunctionVS>(1u),
++      m_ffvsData, sizeof(D3D9FixedFunctionVS));
++
++    m_ffvsValid = true;
++
++    NoteFixedFunctionVSBreaks(changed);
++    m_drawStats.constUploads++;
++  }
++
++
++  void D3D9DeviceEx::NoteFixedFunctionVSBreaks(D3D9FfvsParts Parts) {
++    if (Parts.test(D3D9FfvsPart::World))      NoteBreak(D3D9DrawBreak::World);
++    if (Parts.test(D3D9FfvsPart::View))       NoteBreak(D3D9DrawBreak::View);
++    if (Parts.test(D3D9FfvsPart::Projection)) NoteBreak(D3D9DrawBreak::Projection);
++    if (Parts.test(D3D9FfvsPart::TexMatrix))  NoteBreak(D3D9DrawBreak::TexMatrix);
++    if (Parts.test(D3D9FfvsPart::Lights))     NoteBreak(D3D9DrawBreak::Lights);
++    if (Parts.test(D3D9FfvsPart::Material))   NoteBreak(D3D9DrawBreak::Material);
++    if (Parts.test(D3D9FfvsPart::State))      NoteBreak(D3D9DrawBreak::VertexState);
++  }
++
++
+   void D3D9DeviceEx::UpdateFixedFunctionVS() {
+     bool hasPositionT    = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT);
+     bool hasBlendWeight  = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasBlendWeight);
+@@ -8131,7 +9025,7 @@ namespace dxvk {
+     // Viewport...
+     if (hasPositionT && (m_dirty.test(D3D9DeviceDirtyFlag::FFViewport) || m_ffZTest != IsZTestEnabled())) {
+       m_dirty.clr(D3D9DeviceDirtyFlag::FFViewport);
+-      m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++      MarkFixedFunctionVS(D3D9FfvsPart::State);
+ 
+       const auto& vp = m_state.viewport;
+       // For us to account for the Vulkan viewport rules
+@@ -8160,6 +9054,11 @@ namespace dxvk {
+     }
+ 
+     // Constants...
++    if (m_dirty.test(D3D9DeviceDirtyFlag::FFVertexData) && m_d3d9Options.skipRedundantState) {
++      m_dirty.clr(D3D9DeviceDirtyFlag::FFVertexData);
++      UpdateFixedFunctionVSData(hasPositionT, vertexBlendMode, indexedVertexBlend);
++    }
++
+     if (m_dirty.test(D3D9DeviceDirtyFlag::FFVertexData)) {
+       m_dirty.clr(D3D9DeviceDirtyFlag::FFVertexData);
+ 
+@@ -8197,60 +9096,10 @@ namespace dxvk {
+       }
+ 
+       data->Material = m_state.material;
+-      data->GlobalAmbient = m_state.renderStates[D3DRS_AMBIENT];
+-      data->TweenFactor = bit::cast<float>(m_state.renderStates[D3DRS_TWEENFACTOR]);
+-
+-      bool vertexHasPositionT = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPositionT);
+-      data->VertexHasPositionT = vertexHasPositionT;
+-      data->VertexHasColor0    = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasColor0);
+-      data->VertexHasColor1    = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasColor1);
+-      data->VertexHasPointSize = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasPointSize);
+-      data->VertexHasFog       = m_state.vertexDecl != nullptr && m_state.vertexDecl->TestFlag(D3D9VertexDeclFlag::HasFog);
+-
+-      bool lighting    = m_state.renderStates[D3DRS_LIGHTING] != 0 && !vertexHasPositionT;
+-      bool colorVertex = m_state.renderStates[D3DRS_COLORVERTEX] != 0;
+-      uint32_t mask    = (lighting && colorVertex)
+-                       ? (data->VertexHasColor0 ? D3DMCS_COLOR1 : D3DMCS_MATERIAL)
+-                       | (data->VertexHasColor1 ? D3DMCS_COLOR2 : D3DMCS_MATERIAL)
+-                       : 0;
+-
+-      data->UseLighting      = lighting;
+-      data->NormalizeNormals = m_state.renderStates[D3DRS_NORMALIZENORMALS];
+-      data->LocalViewer      = m_state.renderStates[D3DRS_LOCALVIEWER] && lighting;
+-
+-      data->RangeFog         = m_state.renderStates[D3DRS_RANGEFOGENABLE];
+-
+-      data->DiffuseSource    = m_state.renderStates[D3DRS_DIFFUSEMATERIALSOURCE]  & mask;
+-      data->AmbientSource    = m_state.renderStates[D3DRS_AMBIENTMATERIALSOURCE]  & mask;
+-      data->SpecularSource   = m_state.renderStates[D3DRS_SPECULARMATERIALSOURCE] & mask;
+-      data->EmissiveSource   = m_state.renderStates[D3DRS_EMISSIVEMATERIALSOURCE] & mask;
+-
+-      uint32_t lightCount = lightIdx;
+-      data->LightCount       = lighting ? lightCount : 0;
+-
+-      for (uint32_t i = 0; i < caps::MaxTextureBlendStages; i++) {
+-        uint32_t transformFlags = m_state.textureStages[i][DXVK_TSS_TEXTURETRANSFORMFLAGS] & ~(D3DTTFF_PROJECTED);
+-        uint32_t index          = m_state.textureStages[i][DXVK_TSS_TEXCOORDINDEX];
+-        uint32_t indexFlags     = (index & TCIMask) >> TCIOffset;
+-
+-        transformFlags &= 0b111;
+-        index          &= 0b111;
+-
+-        data->TexcoordTransformFlags[i]  = transformFlags;
+-        data->TexcoordFlags[i]   = indexFlags;
+-        data->TexcoordIndices[i] = index;
+-      }
+-
+-      data->VertexTexcoordDeclMask = m_state.vertexDecl != nullptr ? m_state.vertexDecl->GetTexcoordMask() : 0;
+-
+-      data->VertexBlendMode = uint8_t(vertexBlendMode);
+-
+-      if (vertexBlendMode == D3D9FF_VertexBlendMode_Normal) {
+-        data->VertexBlendIndexed = indexedVertexBlend;
+-        data->VertexBlendCount   = m_state.renderStates[D3DRS_VERTEXBLEND] & 0xff;
+-      }
+ 
+-      data->VertexClipping = m_state.renderStates[D3DRS_CLIPPLANEENABLE] != 0;
++      WriteFixedFunctionVSState(data, lightIdx, vertexBlendMode, indexedVertexBlend);
++      NoteFixedFunctionVSBreaks(std::exchange(m_ffvsParts, D3D9FfvsParts()));
++      m_drawStats.constUploads++;
+     }
+ 
+     if (m_dirty.test(D3D9DeviceDirtyFlag::FFVertexBlend) && vertexBlendMode == D3D9FF_VertexBlendMode_Normal) {
+@@ -8261,6 +9110,7 @@ namespace dxvk {
+         : D3D9MaxVertexBlendTransformsHw;
+ 
+       auto data = GetConstantBuffer(CbvIndex::VSVertexBlendData).AllocTyped<Matrix4>(matrixCount);
++      NoteBreak(D3D9DrawBreak::VertexBlend);
+ 
+       for (uint32_t i = 0; i < matrixCount; i++) {
+         data[i] = m_state.transforms[GetTransformIndex(D3DTS_VIEW)] *
+@@ -8507,6 +9357,8 @@ namespace dxvk {
+     if (m_iaState.primitiveType != PrimType) {
+       m_iaState.primitiveType = PrimType;
+ 
++      NoteBreak(D3D9DrawBreak::Topology);
++
+       EmitCs([
+         cPrimType = PrimType
+       ] (DxvkContext* ctx) {
+@@ -8707,13 +9559,13 @@ namespace dxvk {
+     rs[D3DRS_LOCALVIEWER]            = TRUE;
+     rs[D3DRS_RANGEFOGENABLE]         = FALSE;
+     rs[D3DRS_NORMALIZENORMALS]       = FALSE;
+-    m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++    MarkFixedFunctionVS(D3D9FfvsPart::State);
+ 
+     // PS
+     rs[D3DRS_SPECULARENABLE] = FALSE;
+ 
+     rs[D3DRS_AMBIENT]                = 0;
+-    m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++    MarkFixedFunctionVS(D3D9FfvsPart::State);
+ 
+     rs[D3DRS_FOGENABLE]                  = FALSE;
+     rs[D3DRS_FOGCOLOR]                   = 0;
+@@ -8824,6 +9676,8 @@ namespace dxvk {
+       SetStateTexture(i, nullptr);
+     }
+ 
++    m_sent.textures = { };
++
+     EmitCs([
+       cSize = m_state.textures->size()
+     ] (DxvkContext* ctx) {
+@@ -9123,6 +9977,11 @@ namespace dxvk {
+   void D3D9DeviceEx::BindSpecConstants() {
+     m_dirty.clr(D3D9DeviceDirtyFlag::SpecializationEntries);
+ 
++    if (!NeedsSend(m_sent.spec, m_specData))
++      return;
++
++    NoteBreak(D3D9DrawBreak::StageState);
++
+     EmitCs([
+       cSpecData = m_specData
+     ] (DxvkContext* ctx) {
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 83d72c2f..d0aea75a 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -11,6 +11,7 @@
+ #include "d3d9_constant_buffer.h"
+ #include "d3d9_constant_copy.h"
+ #include "d3d9_constant_set.h"
++#include "d3d9_draw_merge.h"
+ 
+ #include "d3d9_state.h"
+ 
+@@ -53,8 +54,18 @@ namespace dxvk {
+     None,
+     Draw,
+     DrawIndexed,
++    DrawMerged,
+   };
+ 
++  /** \brief Parts of the fixed-function vertex constants that may have changed */
++  enum class D3D9FfvsPart : uint32_t {
++    World, View, Projection, TexMatrix, Lights, Material,
++    /// Anything else. May change which of the other parts are used.
++    State,
++  };
++
++  using D3D9FfvsParts = Flags<D3D9FfvsPart>;
++
+   enum class D3D9DeviceDirtyFlag : uint32_t {
+     Framebuffer,
+     ClipPlanes,
+@@ -998,7 +1009,7 @@ namespace dxvk {
+     void UpdateClipPlanes();
+ 
+     template<typename T>
+-    void UpdatePushDataBlock(const T& Block);
++    void UpdatePushDataBlock(D3D9SentState<T>& Sent, const T& Block);
+ 
+     void UpdatePushData();
+ 
+@@ -1027,6 +1038,179 @@ namespace dxvk {
+ 
+     uint32_t GetInstanceCount() const;
+ 
++    void MarkFixedFunctionVS(D3D9FfvsPart part) {
++      m_dirty.set(D3D9DeviceDirtyFlag::FFVertexData);
++      m_ffvsParts.set(part);
++    }
++
++    void UpdateFixedFunctionVSData(bool HasPositionT, D3D9FF_VertexBlendMode BlendMode, bool IndexedBlend);
++
++    void WriteFixedFunctionVSState(D3D9FixedFunctionVS* Data, uint32_t LightCount, D3D9FF_VertexBlendMode BlendMode, bool IndexedBlend) const;
++
++    void NoteFixedFunctionVSBreaks(D3D9FfvsParts Parts);
++
++    /**
++     * \brief Checks whether state needs to be sent
++     *
++     * Always the case unless redundant state is to be skipped.
++     */
++    template<typename T>
++    bool NeedsSend(D3D9SentState<T>& Sent, const T& Value) {
++      if (!m_d3d9Options.skipRedundantState || Sent.update(Value))
++        return true;
++
++      m_drawStats.skipped++;
++      return false;
++    }
++
++    /** \brief Checks whether a draw can be turned into a triangle list */
++    bool CanMergeDraw(D3DPRIMITIVETYPE Type, uint32_t PrimitiveCount) const {
++      return m_d3d9Options.mergeDraws
++          && (Type == D3DPT_TRIANGLELIST || Type == D3DPT_TRIANGLESTRIP || Type == D3DPT_TRIANGLEFAN)
++          && PrimitiveCount <= D3D9DrawMerge::MaxPrimitives
++          && !m_vbSlotTracking.instanced
++          && m_state.renderStates[D3DRS_FILLMODE] == D3DFILL_SOLID
++          && !CanSWVP();
++    }
++
++    /** \brief Checks whether any vertex buffer in use is uploaded per draw */
++    bool UsesPerDrawVertexUpload() const {
++      return (m_state.vertexDecl->GetStreamMask() & m_vbSlotTracking.uploadPerDraw) != 0u;
++    }
++
++    /** \brief Picks the vertex offset that most later draws can share */
++    static uint32_t GetMergeVertexOffset(uint32_t FirstVertex, uint32_t VertexCount) {
++      uint32_t base = FirstVertex & ~(D3D9DrawMerge::VertexWindow - 1u);
++      return FirstVertex - base + VertexCount <= 0xffffu ? base : FirstVertex;
++    }
++
++    /**
++     * \brief Checks whether nothing has changed since the last draw
++     *
++     * If the last command is still a joined draw, then nothing was sent
++     * since. All that is left is state that was set but not sent yet, and
++     * all of that is marked in one of these masks. This saves the larger
++     * part of the work for draws that will be joined anyway.
++     */
++    bool CanReuseDrawState(bool UploadVBOs) const {
++      if (m_csDataType != D3D9CmdType::DrawMerged || !m_merge.reusable)
++        return false;
++
++      // These either stay set while they are not needed,
++      // or come with another flag that is checked here.
++      D3D9DeviceDirtyFlags dirty = m_dirty;
++      dirty.clr(D3D9DeviceDirtyFlag::IndexBuffer,
++                D3D9DeviceDirtyFlag::FFViewport,
++                D3D9DeviceDirtyFlag::FFVertexBlend,
++                D3D9DeviceDirtyFlag::PointScale);
++
++      if (!UploadVBOs)
++        dirty.clr(D3D9DeviceDirtyFlag::VertexBuffers);
++
++      const uint32_t dirtySlots = m_textureSlotTracking.textureDirty
++        | m_textureSlotTracking.samplerStateDirty
++        | m_textureSlotTracking.needsUpload
++        | m_textureSlotTracking.needsMipGen;
++
++      return dirty.isClear()
++          && !(dirtySlots & m_merge.samplerMask)
++          && !(m_merge.dirtyVbs & ~1u)
++          && !(UploadVBOs && m_vbSlotTracking.needsUpload);
++    }
++
++    /** \brief Prepares a draw that was turned into a triangle list */
++    void PrepareMergedDraw(bool UploadVBOs) {
++      if (likely(CanReuseDrawState(UploadVBOs))) {
++        if (UploadVBOs && m_merge.dirtyVbs)
++          SyncVertexBuffers(1u);
++      } else {
++        PrepareDraw(D3DPT_TRIANGLELIST, UploadVBOs, false);
++      }
++    }
++
++    /** \brief Clears the bindings that UP draws reset */
++    void ResetUpBindings(bool Indexed);
++
++    /// Upper limit for indexed draws, since they are copied to the stack
++    constexpr static uint32_t MaxMergeIndices = 1024u;
++
++    /** \brief Allocates list indices and binds the index ring */
++    uint16_t* AllocMergeIndices(uint32_t IndexCount, uint32_t& FirstIndex);
++
++    /** \brief Extends the previous draw if possible, or adds another one */
++    void EmitMergedDraw(uint32_t FirstIndex, uint32_t IndexCount, uint32_t VertexOffset);
++
++    /**
++     * \brief Copies UP vertices behind the previous ones and binds them
++     * \returns Index of the first vertex
++     */
++    uint32_t UploadMergeVertices(const void* pVertexData, uint32_t VertexCount, uint32_t Stride);
++
++    /**
++     * \brief Checks whether UP vertices can go to the shared window
++     *
++     * The position inside the window becomes part of the vertex index.
++     * All streams share that index, so any stream other than 0 would
++     * be read from the wrong place.
++     */
++    bool CanMergeVertices(uint32_t VertexCount, uint32_t Stride) const {
++      return m_state.vertexDecl->GetStreamMask() == 1u
++          && !(Stride & 3u) && Stride <= 1024u && VertexCount <= 0xffffu
++          && VertexCount * Stride <= (1u << 18u)
++          && m_state.vertexDecl->GetSize(0) <= Stride;
++    }
++
++    /**
++     * \brief Gets the application's indices if they can be read
++     *
++     * Copies them and determines the lowest and highest one.
++     */
++    bool ReadIndices(const void* pIndexData, bool Is32Bit, uint32_t IndexCount, uint32_t* pIndices, uint32_t& Min, uint32_t& Max) const;
++
++    /** \brief Tries to draw from the index buffer as a joined draw */
++    bool MergeIndexedDraw(D3DPRIMITIVETYPE PrimitiveType, INT BaseVertexIndex, UINT StartIndex, UINT PrimitiveCount);
++
++    /** \brief Records the vertex buffer to use for later draws */
++    void WantVertexBuffer(uint32_t Slot, const Rc<DxvkBuffer>& Buffer, uint32_t Offset, uint32_t Length, uint32_t Stride);
++
++    /** \brief Drops knowledge about what a slot is bound to */
++    void InvalidateSentVertexBuffer(uint32_t Slot) {
++      m_merge.sentVbs[Slot].valid = false;
++      m_merge.dirtyVbs |= 1u << Slot;
++    }
++
++    /** \brief Sends requested vertex buffers that are not bound yet */
++    void SyncVertexBuffers(uint32_t SlotMask);
++
++    /** \brief Makes sure that the requested index buffer is bound */
++    void SyncIndexBuffer();
++
++    /** \brief Counts a draw and why it was not joined */
++    void CountDraw(D3D9DrawCall Call, D3DPRIMITIVETYPE Type, uint32_t VertexCount) {
++      if (!m_d3d9Options.drawStats)
++        return;
++
++      m_drawStats.calls[uint32_t(Call)]++;
++      m_drawStats.types[uint32_t(Type) < 7u ? uint32_t(Type) : 0u]++;
++      m_drawStats.vertices += VertexCount;
++    }
++
++    void CountUnmergedDraw() {
++      uint32_t breaks = std::exchange(m_drawBreaks, 0u);
++
++      if (!m_d3d9Options.drawStats)
++        return;
++
++      if (!breaks)
++        breaks = 1u << uint32_t(D3D9DrawBreak::Other);
++
++      for (uint32_t i : bit::BitMask(breaks))
++        m_drawStats.breaks[i]++;
++
++      if (!(breaks & (breaks - 1u)))
++        m_drawStats.breaksAlone[bit::tzcnt(breaks)]++;
++    }
++
+     void PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBOs);
+ 
+     void EnsureSamplerLimit();
+@@ -1055,6 +1239,15 @@ namespace dxvk {
+ 
+     void BindIndices();
+ 
++    /**
++     * \brief Notes why the next draw will not be able to join the last one
++     */
++    void NoteBreak(D3D9DrawBreak reason) {
++      m_drawBreaks |= 1u << uint32_t(reason);
++    }
++
++    void LogDrawStats();
++
+     D3D9DeviceLock LockDevice() {
+       return m_multithread.acquire();
+     }
+@@ -1591,6 +1784,35 @@ namespace dxvk {
+     VkDeviceSize                    m_upBufferOffset  = 0ull;
+     void*                           m_upBufferMapPtr  = nullptr;
+ 
++    D3D9DrawMerge                   m_merge;
++    D3D9TriangleTable               m_triangleTable;
++    D3D9DrawStats                   m_drawStats;
++    uint32_t                        m_drawBreaks = 0u;
++
++    // State as last sent to the CS thread
++    struct {
++      D3D9SentState<std::array<char, sizeof(DxvkBlendMode) + 4u>> blend;
++      D3D9SentState<DxvkDepthStencilState>  depthStencil;
++      D3D9SentState<DxvkRasterizerState>    rasterizer;
++      D3D9SentState<DxvkMultisampleState>   multisample;
++      D3D9SentState<DxvkDepthBias>          depthBias;
++      D3D9SentState<DxvkViewport>           viewport;
++      D3D9SentState<D3D9SpecData>           spec;
++      D3D9SentState<decltype(D3D9PushData::shared)> pushShared;
++      D3D9SentState<decltype(D3D9PushData::vs)>     pushVs;
++      D3D9SentState<decltype(D3D9PushData::ffvs)>   pushFfvs;
++      D3D9SentState<decltype(D3D9PushData::ffps)>   pushFfps;
++      std::array<const DxvkImageView*, SamplerCount> textures = { };
++      std::array<D3D9SentState<std::array<DWORD, SamplerStateCount + 1u>>, SamplerCount> samplers;
++    } m_sent;
++
++    // Fixed-function vertex constants as last uploaded. Unused parts are stale.
++    alignas(16) char                m_ffvsData[sizeof(D3D9FixedFunctionVS)] = { };
++    bool                            m_ffvsValid = false;
++    bool                            m_ffvsNormalStale = true;
++    uint32_t                        m_ffvsLightCount = 0u;
++    D3D9FfvsParts                   m_ffvsParts;
++
+     DxvkStagingBuffer               m_stagingBuffer;
+     Rc<sync::Fence>                 m_stagingBufferFence;
+     VkDeviceSize                    m_stagingMemorySignaled = 0ull;
+diff --git a/src/d3d9/d3d9_draw_merge.h b/src/d3d9/d3d9_draw_merge.h
+new file mode 100644
+index 00000000..df6fedcd
+--- /dev/null
++++ b/src/d3d9/d3d9_draw_merge.h
+@@ -0,0 +1,223 @@
++#pragma once
++
++#include <array>
++#include <cstring>
++
++#include "d3d9_include.h"
++
++#include "../dxvk/dxvk_buffer.h"
++
++#if defined(__SSE2__)
++#include <emmintrin.h>
++#endif
++
++namespace dxvk {
++
++  /**
++   * \brief Reason why a draw could not join the previous one
++   *
++   * Set where a command is emitted, consumed by the next draw.
++   */
++  enum class D3D9DrawBreak : uint32_t {
++    World, View, Projection, TexMatrix, Lights, Material, VertexState, VertexBlend,
++    Texture, Sampler, Blend, DepthStencil, Raster, Viewport, StageState, PushData,
++    Layout, VertexBuffer, IndexBuffer, Shader, Target, Upload, Discard, Topology,
++    Other, Count
++  };
++
++  constexpr const char* D3D9DrawBreakNames[] = {
++    "world", "view", "projection", "texmatrix", "lights", "material", "vertexstate", "vertexblend",
++    "texture", "sampler", "blend", "depth", "raster", "viewport", "stagestate", "pushdata",
++    "layout", "vertexbuffer", "indexbuffer", "shader", "target", "upload", "discard", "topology",
++    "other"
++  };
++
++  static_assert(sizeof(D3D9DrawBreakNames) / sizeof(char*) == uint32_t(D3D9DrawBreak::Count));
++
++  /** \brief Kind of draw call the application made */
++  enum class D3D9DrawCall : uint32_t { Dp, Dip, Up, Diup, Count };
++
++  /**
++   * \brief Totals for the log. Plain counters, only touched with the device lock held.
++   */
++  struct D3D9DrawStats {
++    std::array<uint32_t, 4> calls = { };
++    std::array<uint32_t, 7> types = { };
++    std::array<uint32_t, uint32_t(D3D9DrawBreak::Count)> breaks = { };
++    std::array<uint32_t, uint32_t(D3D9DrawBreak::Count)> breaksAlone = { };
++
++    uint32_t frames       = 0u;
++    uint32_t vertices     = 0u;
++    uint32_t converted    = 0u; ///< Triangle draws written as an indexed list
++    uint32_t merged       = 0u; ///< Added to the previous Vulkan draw
++    uint32_t batched      = 0u; ///< Same command, but its own draw (multi-draw)
++    uint32_t skipped      = 0u; ///< State commands dropped as unchanged
++    uint32_t constUploads = 0u; ///< Fixed-function vertex constant uploads
++    uint32_t targets      = 0u; ///< Framebuffer changes
++    uint32_t clears       = 0u;
++    uint32_t copies       = 0u; ///< StretchRect
++    uint32_t uploads      = 0u; ///< Buffer uploads through a copy
++    uint32_t discards     = 0u; ///< Buffer locks with DISCARD
++    uint32_t submits      = 0u;
++  };
++
++  /**
++   * \brief Last state value sent to the CS thread
++   */
++  template<typename T>
++  struct D3D9SentState {
++    using Type = T;
++
++    alignas(16) char data[sizeof(T)];
++    bool valid = false;
++
++    /// Remembers the value, returns false if it is the one already sent.
++    bool update(const T& value) {
++      if (valid && !std::memcmp(data, &value, sizeof(T)))
++        return false;
++
++      std::memcpy(data, &value, sizeof(T));
++      valid = true;
++      return true;
++    }
++  };
++
++  /** \brief Vertex buffer binding, as requested by the application */
++  struct D3D9WantedVertexBuffer {
++    Rc<DxvkBuffer>  buffer;
++    uint32_t        offset = 0u;
++    uint32_t        length = 0u;
++    uint32_t        stride = 0u;
++  };
++
++  /**
++   * \brief Vertex buffer binding, as last sent to the CS thread
++   *
++   * The pointer is only compared. The context keeps a reference
++   * for as long as the buffer is bound, so it cannot be reused.
++   */
++  struct D3D9SentVertexBuffer {
++    const DxvkBuffer* buffer = nullptr;
++    uint32_t        offset = 0u;
++    uint32_t        length = 0u;
++    uint32_t        stride = 0u;
++    bool            valid  = false;
++  };
++
++  /** \brief State for joining small draws */
++  struct D3D9DrawMerge {
++    /// Number of 16-bit indices in the index ring
++    constexpr static uint32_t IndexCount = 1u << 19u;
++    /// Space behind the ring, since indices are written in blocks
++    constexpr static uint32_t IndexPadding = 8u;
++    /// Larger draws gain nothing from being joined
++    constexpr static uint32_t MaxPrimitives = 4096u;
++    /// Window of vertices reachable from one vertex offset
++    constexpr static uint32_t VertexWindow = 1u << 15u;
++
++    Rc<DxvkBuffer>  indexBuffer;
++    uint16_t*       indexPtr    = nullptr;
++    uint32_t        indexOffset = 0u;
++
++    std::array<D3D9WantedVertexBuffer, caps::MaxStreams> wantedVbs = { };
++    std::array<D3D9SentVertexBuffer,   caps::MaxStreams> sentVbs   = { };
++
++    DxvkBufferSlice wantedIb;
++    VkIndexType     wantedIbType = VK_INDEX_TYPE_UINT32;
++
++    enum class IndexBinding { Unknown, Wanted, Ring } sentIb = IndexBinding::Unknown;
++
++    /// Vertices to add since stream 0 is bound at a smaller offset than requested
++    uint32_t        vertexAdjust = 0u;
++
++    /// Slots where the sent binding may differ from the requested one
++    uint32_t        dirtyVbs = 0u;
++
++    /// Whether the last draw used no programmable shaders and had no
++    /// feedback loops, and the samplers that it used. See CanReuseDrawState.
++    bool            reusable    = false;
++    uint32_t        samplerMask = 0u;
++
++    /// Whether stream 0 may be bound at a smaller offset
++    bool            foldOffset = false;
++  };
++
++  /**
++   * \brief Writes a triangle draw as list indices
++   *
++   * Keeps the order of triangles and of the vertices inside each
++   * triangle exactly as Vulkan defines them for strips and fans,
++   * so that culling, flat shading and interpolation are unchanged.
++   */
++  template<typename Fn>
++  inline void WriteTriangleList(uint16_t* dst, D3DPRIMITIVETYPE type, uint32_t primitiveCount, const Fn& vertex) {
++    switch (type) {
++      case D3DPT_TRIANGLESTRIP: {
++        for (uint32_t i = 0; i < primitiveCount; i++, dst += 3) {
++          uint32_t odd = i & 1u;
++          dst[0] = vertex(i);
++          dst[1] = vertex(i + 1u + odd);
++          dst[2] = vertex(i + 2u - odd);
++        }
++      } break;
++
++      case D3DPT_TRIANGLEFAN: {
++        for (uint32_t i = 0; i < primitiveCount; i++, dst += 3) {
++          dst[0] = vertex(i + 1u);
++          dst[1] = vertex(i + 2u);
++          dst[2] = vertex(0u);
++        }
++      } break;
++
++      default: {
++        for (uint32_t i = 0; i < 3u * primitiveCount; i++)
++          dst[i] = vertex(i);
++      } break;
++    }
++  }
++
++  /**
++   * \brief List indices of small non-indexed draws, starting at vertex 0
++   */
++  struct D3D9TriangleTable {
++    constexpr static uint32_t MaxPrimitives = 128u;
++    constexpr static uint32_t Size = 3u * MaxPrimitives + D3D9DrawMerge::IndexPadding;
++
++    alignas(16) std::array<std::array<uint16_t, Size>, 3u> data = { };
++
++    D3D9TriangleTable() {
++      auto identity = [] (uint32_t i) { return uint16_t(i); };
++
++      WriteTriangleList(data[0].data(), D3DPT_TRIANGLELIST,  MaxPrimitives, identity);
++      WriteTriangleList(data[1].data(), D3DPT_TRIANGLESTRIP, MaxPrimitives, identity);
++      WriteTriangleList(data[2].data(), D3DPT_TRIANGLEFAN,   MaxPrimitives, identity);
++    }
++  };
++
++  /**
++   * \brief Writes a non-indexed triangle draw as list indices
++   *
++   * May write up to IndexPadding indices more than necessary, which
++   * is fine since the space behind them is always unused.
++   */
++  inline void WriteSequentialTriangles(const D3D9TriangleTable& table, uint16_t* dst, D3DPRIMITIVETYPE type, uint32_t primitiveCount, uint32_t firstVertex) {
++#if defined(__SSE2__)
++    if (primitiveCount <= D3D9TriangleTable::MaxPrimitives) {
++      const uint16_t* src = table.data[uint32_t(type) - uint32_t(D3DPT_TRIANGLELIST)].data();
++      const __m128i offset = _mm_set1_epi16(short(firstVertex));
++
++      for (uint32_t i = 0; i < 3u * primitiveCount; i += 8u) {
++        __m128i indices = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i));
++        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_add_epi16(indices, offset));
++      }
++
++      return;
++    }
++#endif
++
++    WriteTriangleList(dst, type, primitiveCount, [firstVertex] (uint32_t i) {
++      return uint16_t(i + firstVertex);
++    });
++  }
++
++}
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index e46864e2..15277ff7 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -77,6 +77,10 @@ namespace dxvk {
+     this->countLosableResources         = config.getOption<bool>        ("d3d9.countLosableResources",         true);
+     this->reproducibleCommandStream     = config.getOption<bool>        ("d3d9.reproducibleCommandStream",     false);
+     this->extraFrontbuffer              = config.getOption<bool>        ("d3d9.extraFrontbuffer",              false);
++    this->mergeDraws                    = config.getOption<bool>        ("d3d9.mergeDraws",                    false);
++    this->mergeIndexLimit               = uint32_t(std::max(config.getOption<int32_t>("d3d9.mergeIndexLimit",  128), 0));
++    this->skipRedundantState            = config.getOption<bool>        ("d3d9.skipRedundantState",            false);
++    this->drawStats                     = uint32_t(std::max(config.getOption<int32_t>("d3d9.drawStats",        0), 0));
+ 
+     // D3D8 options
+     this->drefScaling = config.getOption<int32_t>("d3d8.scaleDref", 0);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index e69a39a6..faea2a99 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -172,6 +172,19 @@ namespace dxvk {
+ 
+     /// Add an extra front buffer to make GetFrontBufferData() work correctly when the swapchain only has a single buffer
+     bool extraFrontbuffer;
++
++    /// Join consecutive small triangle draws that use the same state
++    bool mergeDraws;
++
++    /// Largest indexed draw to join, in indices. Needs to read the
++    /// application's index buffer, which may be uncached memory.
++    uint32_t mergeIndexLimit;
++
++    /// Do not send state again that has not changed since the last draw
++    bool skipRedundantState;
++
++    /// Write draw totals to the log every given number of frames
++    uint32_t drawStats;
+   };
+ 
+ }

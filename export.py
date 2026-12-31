@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Builds the Switch package for Ephinea PSOBB from your own copy of the game.
 
-    python export.py GAME_FOLDER OUTPUT_FOLDER     build the package
-    python export.py --check OUTPUT_FOLDER CARD    compare the SD card with the package
+    python export.py GAME_FOLDER OUTPUT_FOLDER                  build the package
+    python export.py --merge-draws GAME_FOLDER OUTPUT_FOLDER    the same with the experimental DXVK
+    python export.py --check OUTPUT_FOLDER CARD                 compare the SD card with the package
 
 Needs Python 3.8 or newer, nothing else. Contains no game files: they are copied from GAME_FOLDER.
 """
@@ -12,6 +13,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CORKDECK = ("https://github.com/plv890/CorkDeck/releases/download/v0.6/CorkDeck-0.6.zip",
             "c520573ff016cca518d5acee2e6d07fbcd0da6e34c65d6e911768ed84edb55ff")
+# Built from the patches in corkdeck/ and dxvk/, too large to keep beside them
+RELEASE = "https://github.com/Jacob7122/ephinea-switch/releases/download/v1.0/"
+RUNTIME = (RELEASE + "wine-nx-runtime.nro", "fe6370b5acbc93616e2517b382a4f33bc17bf769fbdd2f36bf16ce11c6a48f0d")
+MERGE = (RELEASE + "d3d9-merge.dll", "a360f524fe67f9de7237bacdadbca17a039e519f4b3c0ac4734e313080bc703b")
+MERGE_CONF = "d3d9.mergeDraws = True\nd3d9.skipRedundantState = True\nd3d9.drawStats = 300\n"
+DINPUT_SHA = "55dd28e0706c134c8ffa229a01faf10247c02c43eea5ccfd7ec00e214aeba73e"
 # The set of Windows components CorkDeck 0.6 itself installs (source/horizon_dlls.h)
 RAW = "https://raw.githubusercontent.com/autorunhq/autorun-horizon-dlls/"
 REV = RAW + "5d6eccb82c266f037dd4305037c986b6303cd59a/"
@@ -26,14 +33,19 @@ GAME = ["PsoBB.exe", "ephinea.dll", "D3DCompiler_43.dll", "d3dx9_43.dll", "PSO.i
 SETTINGS = """title=Ephinea PSOBB (unofficial setup)
 dxvk-hud=fps
 FEX_SMCCHECKS=mtrack
-FEX_X87REDUCEDPRECISION=0
+FEX_X87REDUCEDPRECISION=1
 four-cores=1
-vsync=1
-dinput-gamepad=1
+vsync=0
+dinput-gamepad=legacy
 button-layout=xbox
 mouse-cursor=hide
+lsfg-performance=0
+directx10=0
+cpu=fex
+sync=standard
+own-controls=1
+pad-as-keyboard=0
 """
-KEYS = "# Used until the game reads the controller itself. A is Enter, B is Escape.\nA=0x0d\nB=0x1b\n"
 
 
 def sha(path):
@@ -111,7 +123,7 @@ def write_record(root, m, files):
                                      "from their manifest.\n\n" + "".join(reg)).encode())
 
 
-def build(game, out):
+def build(game, out, merge=False):
     if not (game / "PsoBB.exe").is_file() or not (game / "ephinea.dll").is_file():
         raise SystemExit(f"No Ephinea game in: {game}\nChoose the folder that contains PsoBB.exe and ephinea.dll.")
     if out.exists():
@@ -121,12 +133,17 @@ def build(game, out):
     fex = HERE / "fex/libwow64fex.dll"
     if sha(fex) != FEX_SHA:
         raise SystemExit("fex/libwow64fex.dll is damaged. Download this project again.")
+    dinput = HERE / "corkdeck/dinput8.dll"
+    if sha(dinput) != DINPUT_SHA:
+        raise SystemExit("corkdeck/dinput8.dll is damaged. Download this project again.")
     tmp = out.with_name(out.name + ".unfinished")          # an interrupted run continues here
     root = tmp / "switch/wine"
     root.mkdir(parents=True, exist_ok=True)
 
-    print("1/4 CorkDeck 0.6")
+    print("1/4 CorkDeck 0.6 and the changed version of it (about 70 MB)")
     cork = zipfile.ZipFile(io.BytesIO(fetch(*CORKDECK)))
+    runtime = fetch(*RUNTIME)
+    d3d9 = fetch(*MERGE) if merge else None
     print("2/4 Windows components (about 200 MB to download)")
     m = json.loads(fetch(*MANIFEST))
     files = [f for f in m["files"] if f["path"] in FOLDERS and set(f["requires"].get("features", [])) <= FEATURES]
@@ -155,6 +172,13 @@ def build(game, out):
         to.parent.mkdir(parents=True, exist_ok=True)
         to.write_bytes(cork.read(i))
     shutil.copyfile(fex, root / "drive_c/windows/system32/libwow64fex.dll")
+    shutil.copyfile(dinput, root / "drive_c/windows/syswow64/dinput8.dll")
+    (root / "wine-nx-runtime.nro").write_bytes(runtime)
+    if merge:
+        dxvk = root / "drive_c/dxvk/d3d9.dll"
+        dxvk.with_name("d3d9-original.bin").write_bytes(dxvk.read_bytes())
+        dxvk.write_bytes(d3d9)
+        (root / "dxvk-experiment.conf").write_bytes(MERGE_CONF.encode())
 
     print("3/4 Your game files")
     to = root / "drive_c/EphineaPSO"
@@ -176,7 +200,6 @@ def build(game, out):
             print("    WARNING, missing or empty in the game folder:", name)
     shutil.copyfile(HERE / "setup/ephinea-setup.exe", to / "ephinea-setup.exe")
     (to / "PsoBB.wine-nx.txt").write_bytes(SETTINGS.encode())
-    (to / "PsoBB.keys.txt").write_bytes(KEYS.encode())
 
     print("4/4 Checksums")
     names = sorted(p for p in (tmp / "switch").rglob("*") if p.is_file())
@@ -208,9 +231,11 @@ if __name__ == "__main__":
     try:
         if len(a) == 3 and a[0] == "--check":
             sys.exit(check(Path(a[1]), Path(a[2])))
+        merge = a[:1] == ["--merge-draws"]
+        a = a[merge:]
         if len(a) != 2 or a[0].startswith("-"):
             sys.exit(__doc__)
-        build(Path(a[0]), Path(a[1]))
+        build(Path(a[0]), Path(a[1]), merge)
     except KeyboardInterrupt:
         sys.exit("\nStopped. Run the same command again to continue.")
     except OSError as e:

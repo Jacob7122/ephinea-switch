@@ -1,0 +1,127 @@
+--- a/src/nouveau/horizon/nouveau_horizon_memory.c
++++ b/src/nouveau/horizon/nouveau_horizon_memory.c
+@@ -1130,6 +1130,75 @@
+    simple_mtx_unlock(&runtime->memory_identity_mutex);
+ }
+ 
++/* Host imports of whole big pages (64 KiB) get big-page GPU addresses, as the
++ * driver's own memory does; 0 maps every import with 4 KiB pages.
++ */
++int wine_nx_nouveau_import_big_pages = 1;
++
++/* Imports mapped so far, for the log: big-page count and bytes, then 4 KiB
++ * count and bytes.
++ */
++uint64_t wine_nx_nouveau_import_maps[4];
++
++static void
++nouveau_horizon_import_note(bool big, uint64_t size_B)
++{
++   p_atomic_inc(&wine_nx_nouveau_import_maps[big ? 0 : 2]);
++   p_atomic_add(&wine_nx_nouveau_import_maps[big ? 1 : 3], size_B);
++}
++
++/* Map a whole import into the big-page heap.  Tiled images bound to an import
++ * are already mapped from it with big pages (nouveau_horizon_va_bind), with
++ * this ioctl, handle and page size; this does the same for its plain address,
++ * which buffers use.  Returns false with nothing mapped if it does not fit or
++ * the kernel refuses.  Called with device->va_mutex held.
++ */
++static bool
++nouveau_horizon_memory_map_gpu_big_locked(
++   struct nouveau_horizon_memory *memory, uint64_t *gpu_addr_out)
++{
++   struct nouveau_horizon_device *device = memory->device;
++   struct nouveau_horizon_memory_identity *identity = memory->identity;
++   const uint64_t size_B = identity->size_B;
++   const uint64_t align_B = device->bind_align_B;
++
++   if (!wine_nx_nouveau_import_big_pages ||
++       ((uintptr_t)identity->cpu_addr & (align_B - 1)) != 0 ||
++       (size_B & (align_B - 1)) != 0)
++      return false;
++
++   const uint64_t addr = util_vma_heap_alloc(&device->va_heap, size_B, align_B);
++   if (addr == 0)
++      return false;
++
++   if (R_FAILED(nvAddressSpaceAllocFixed(&device->addr_space, false,
++                                         size_B, addr))) {
++      util_vma_heap_free(&device->va_heap, addr, size_B);
++      return false;
++   }
++
++   u64 mapped_addr = addr;
++   Result rc = nvioctlNvhostAsGpu_MapBufferEx(
++      device->addr_space.fd,
++      NvMapBufferFlags_FixedOffset |
++      (nouveau_horizon_memory_is_gpu_cacheable(memory) ?
++          NvMapBufferFlags_IsCacheable : 0),
++      identity->backing_kind, nvMapGetHandle(&identity->map),
++      device->page_size_B, 0, size_B, addr, &mapped_addr);
++   if (R_SUCCEEDED(rc) && mapped_addr == addr) {
++      *gpu_addr_out = addr;
++      return true;
++   }
++
++   /* The address stays reserved if anything of this cannot be undone. */
++   if (R_SUCCEEDED(rc) &&
++       R_FAILED(nvAddressSpaceUnmap(&device->addr_space, mapped_addr)))
++      return false;
++   if (R_SUCCEEDED(nvAddressSpaceFree(&device->addr_space, addr, size_B)))
++      util_vma_heap_free(&device->va_heap, addr, size_B);
++   return false;
++}
++
+ enum nouveau_horizon_status
+ nouveau_horizon_memory_map_gpu_small(struct nouveau_horizon_memory *memory,
+                                      uint64_t *gpu_addr_out)
+@@ -1145,11 +1214,17 @@
+    if (status != NOUVEAU_HORIZON_SUCCESS)
+       return status;
+ 
++   u64 gpu_addr = 0;
++   simple_mtx_lock(&device->va_mutex);
++   if (nouveau_horizon_memory_map_gpu_big_locked(memory, gpu_addr_out)) {
++      simple_mtx_unlock(&device->va_mutex);
++      nouveau_horizon_import_note(true, identity->size_B);
++      return NOUVEAU_HORIZON_SUCCESS;
++   }
++
+    /* Kernel-chosen VA with 4 KiB pages, from the small-page region disjoint
+     * from the fixed big-page heap.
+     */
+-   u64 gpu_addr = 0;
+-   simple_mtx_lock(&device->va_mutex);
+    Result rc = nvioctlNvhostAsGpu_MapBufferEx(
+       device->addr_space.fd,
+       nouveau_horizon_memory_is_gpu_cacheable(memory) ?
+@@ -1168,6 +1243,7 @@
+          rc, NOUVEAU_HORIZON_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+ 
++   nouveau_horizon_import_note(false, identity->size_B);
+    *gpu_addr_out = gpu_addr;
+    return NOUVEAU_HORIZON_SUCCESS;
+ }
+@@ -1182,10 +1258,19 @@
+    struct nouveau_horizon_device *device = memory->device;
+    simple_mtx_lock(&device->va_mutex);
+    const Result rc = nvAddressSpaceUnmap(&device->addr_space, gpu_addr);
++   /* A big-page address came from the fixed heap and goes back to it.  If the
++    * kernel keeps it, it only stays reserved: nothing is mapped there now.
++    */
++   if (R_SUCCEEDED(rc) && gpu_addr >= device->va_start &&
++       gpu_addr < device->va_end &&
++       R_SUCCEEDED(nvAddressSpaceFree(&device->addr_space, gpu_addr,
++                                      memory->identity->size_B)))
++      util_vma_heap_free(&device->va_heap, gpu_addr,
++                         memory->identity->size_B);
+    simple_mtx_unlock(&device->va_mutex);
+    if (R_FAILED(rc)) {
+       nouveau_horizon_log(device, NOUVEAU_HORIZON_LOG_ERROR,
+-                          "small-page GPU unmap at 0x%llx failed: 0x%x",
++                          "import GPU unmap at 0x%llx failed: 0x%x",
+                           (unsigned long long)gpu_addr, R_VALUE(rc));
+       return nouveau_horizon_status_from_result(
+          rc, NOUVEAU_HORIZON_ERROR_SYSTEM);
